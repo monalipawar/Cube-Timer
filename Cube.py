@@ -1,5 +1,6 @@
 """CubeArena: speedcubing timer, games and AI coach. Run: streamlit run app.py"""
 import datetime as dt
+import heapq
 import json
 import math
 import os
@@ -97,7 +98,7 @@ def inverse(alg):
                     for m in reversed(alg.split()))
 
 
-def net_svg(n, state, width=300):
+def net_svg(n, state, width=300, colors=COLORS):
     cell = width / (4 * n)
     origin = {"U": (1, 0), "L": (0, 1), "F": (1, 1), "R": (2, 1), "B": (3, 1), "D": (1, 2)}
     rects = []
@@ -106,7 +107,7 @@ def net_svg(n, state, width=300):
         r, c = divmod(k, n)
         ox, oy = origin[FACES[f]]
         rects.append(f'<rect x="{(ox*n+c)*cell:.2f}" y="{(oy*n+r)*cell:.2f}" width="{cell:.2f}" '
-                     f'height="{cell:.2f}" fill="{COLORS[colour]}" stroke="#111" stroke-width="1"/>')
+                     f'height="{cell:.2f}" fill="{colors[colour]}" stroke="#111" stroke-width="1"/>')
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{cell*3*n:.0f}">'
             + "".join(rects) + "</svg>")
 
@@ -212,17 +213,118 @@ def solve_cross(alg, face):
     return " ".join(out)
 
 
-PLL = {
-    "T": "R U R' U' R' F R2 U' R' U' R U R' F'",
-    "Y": "F R U' R' U' R U R' F' R U R' U' R' F R F'",
-    "Jb": "R U R' F' R U R' U' R' F R2 U' R' U'",
-    "Ua": "R U' R U R U R U' R' U' R2",
-    "Ub": "R2 U R U R' U' R' U' R' U R'",
-    "H": "M2 U M2 U2 M2 U M2",
-    "Z": "M' U M2 U M2 U M' U2 M2",
-    "Aa": "x R' U R' D2 R U' R' D2 R2 x'",
-    "F": "R' U' F' R U R' U' R' F R2 U' R' U' R U R' U R",
-}
+PLL = dict(line.split("|") for line in """Aa|x R' U R' D2 R U' R' D2 R2 x'
+Ab|x R2 D2 R U R' D2 R U' R x'
+E|x' R U' R' D R U R' D' R U R' D R U' R' D' x
+F|R' U' F' R U R' U' R' F R2 U' R' U' R U R' U R
+Ga|R2 U R' U R' U' R U' R2 U' D R' U R D'
+Gb|R' U' R U D' R2 U R' U R U' R U' R2 D
+Gc|R2 U' R U' R U R' U R2 U D' R U' R' D
+Gd|R U R' U' D R2 U' R U' R' U R' U R2 D'
+H|M2 U M2 U2 M2 U M2
+Ja|x R2 F R F' R U2 r' U r U2 x'
+Jb|R U R' F' R U R' U' R' F R2 U' R' U'
+Na|R U R' U R U R' F' R U R' U' R' F R2 U' R' U2 R U' R'
+Nb|R' U R U' R' F' U' F R U R' F R' F' R U' R
+Ra|R U' R' U' R U R D R' U' R D' R' U2 R'
+Rb|R2 F R U R U' R' F' R U2 R' U2 R
+T|R U R' U' R' F R2 U' R' U' R U R' F'
+Ua|R U' R U R U R U' R' U' R2
+Ub|R2 U R U R' U' R' U' R' U R'
+V|R' U R' U' y R' F' R2 U' R' U R' F R F y'
+Y|F R U' R' U' R U R' F' R U R' U' R' F R F'
+Z|M' U M2 U M2 U M' U2 M2""".splitlines())
+
+OLL = {str(i): alg for i, alg in enumerate("""R U2 R2 F R F' U2 R' F R F'
+F R U R' U' F' f R U R' U' f'
+f R U R' U' f' U' F R U R' U' F'
+f R U R' U' f' U F R U R' U' F'
+r' U2 R U R' U r
+r U2 R' U' R U' r'
+r U R' U R U2 r'
+r' U' R U' R' U2 r
+R U R' U' R' F R2 U R' U' F'
+R U R' U R' F R F' R U2 R'
+r U R' U R' F R F' R U2 r'
+M' R' U' R U' R' U2 R U' M
+F U R U' R2 F' R U R U' R'
+R' F R U R' F' R F U' F'
+r' U' r R' U' R U r' U r
+r U r' R U R' U' r U' r'
+R U R' U R' F R F' U2 R' F R F'
+r U R' U R U2 r2 U' R U' R' U2 r
+r' R U R U R' U' r R2 F R F'
+r U R' U' M2 U R U' R' U' M'
+R U2 R' U' R U R' U' R U' R'
+R U2 R2 U' R2 U' R2 U2 R
+R2 D R' U2 R D' R' U2 R'
+r U R' U' r' F R F'
+F' r U R' U' r' F R
+R U2 R' U' R U' R'
+R U R' U R U2 R'
+r U R' U' r' R U R U' R'
+R U R' U' R U' R' F' U' F R U R'
+F R' F R2 U' R' U' R U R' F2
+R' U' F U R U' R' F' R
+L U F' U' L' U L F L'
+R U R' U' R' F R F'
+R U R2 U' R' F R U R U' F'
+R U2 R2 F R F' R U2 R'
+L' U' L U' L' U L U L F' L' F
+F R' F' R U R U' R'
+R U R' U R U' R' U' R' F R F'
+L F' L' U' L U F U' L'
+R' F R U R' U' F' U R
+R U R' U R U2 R' F R U R' U' F'
+R' U' R U' R' U2 R F R U R' U' F'
+F' U' L' U L F
+f R U R' U' f'
+F R U R' U' F'
+R' U' R' F R F' U R
+R' U' R' F R F' R' F R F' U R
+F R U R' U' R U R' U' F'
+r U' r2 U r2 U r2 U' r
+r' U r2 U' r2 U' r2 U r'
+F U R U' R' U R U' R' F'
+R U R' U R U' B U' B' R'
+r' U' R U' R' U R U' R' U2 r
+r U R' U R U' R' U R U2 r'
+R U2 R2 U' R U' R' U2 F R F'
+r U r' U R U' R' U R U' R' r U' r'
+R U R' U' M' U R U' r'""".splitlines(), 1)}
+
+
+@lru_cache(None)
+def f2l_algs():
+    """All 41 F2L cases for the front-right slot, solved by search so none are mistyped."""
+    blocks = ["U", "U'", "U2", "R U R'", "R U' R'", "R U2 R'", "F' U F", "F' U' F",
+              "F' U2 F", "R' F R F'", "F R' F' R"]
+
+    def move(state, alg):              # state = where the pair's two marker stickers are
+        for m in alg.split():
+            p = move_perm(3, m)
+            state = (p[state[0]], p[state[1]])
+        return state
+
+    solved = (29, 23)
+    best, queue = {solved: ""}, [(0, "", solved)]
+    while queue:                       # cheapest-first search outwards from solved
+        cost, alg, state = heapq.heappop(queue)
+        if alg != best[state]:
+            continue
+        for block in blocks:
+            new_state = move(state, inverse(block))
+            new_alg = f"{block} {alg}".strip()
+            old = best.get(new_state)
+            if old is None or len(new_alg.split()) < len(old.split()):
+                best[new_state] = new_alg
+                heapq.heappush(queue, (len(new_alg.split()), new_alg, new_state))
+    cases, seen = [], {solved}
+    for state, alg in sorted(best.items(), key=lambda item: (len(item[1].split()), item[1])):
+        if state not in seen:          # one entry per case, ignoring U-layer turns
+            cases.append(alg)
+            seen.update(move(state, auf) for auf in ("", "U", "U2", "U'"))
+    return {str(i): alg for i, alg in enumerate(cases, 1)}
 
 
 # ---------- random-state scrambles (2x2 and 3x3) ----------
@@ -548,7 +650,7 @@ with st.sidebar:
         st.query_params.clear()
         ss.clear()
         st.rerun()
-    page = st.radio("Mode", ["Timer", "Race", "Bot battle", "Daily challenge", "PLL trainer",
+    page = st.radio("Mode", ["Timer", "Race", "Bot battle", "Daily challenge", "Trainers",
                              "Coach", "Stats", "Trophies & data"])
     event = st.selectbox("Event", list(EVENTS), index=1)
     session = st.number_input("Session", 1, 15, 1)
@@ -559,7 +661,11 @@ with st.sidebar:
     st.progress((xp - low) / (high - low), text=f"Level {level} · {xp} XP")
     c1, c2 = st.columns(2)
     c1.metric("Streak", f"{streak()} 🔥")
-    c2.metric("Elo", db["elo"])
+    done = sum(s["mode"] != "import" for s in db["solves"])
+    if done >= 25:
+        c2.metric("Elo", db["elo"])
+    else:
+        c2.caption(f"Do 25 solves to see your Elo ({done}/25)")
 
 if "party" in ss:
     st.balloons()
@@ -700,6 +806,121 @@ def race_page():
         st.rerun()
 
 
+# Trainers are shown with yellow on top, green in front (white cross on the bottom).
+TRAIN_COLORS = {**COLORS, "U": COLORS["D"], "D": COLORS["U"], "R": COLORS["L"], "L": COLORS["R"]}
+
+
+def case_label(step, case):
+    return case if step == "PLL" else f"{step} {case}"
+
+
+def trainer_page():
+    st.header("Trainers")
+    step = st.radio("Step", ["Cross", "F2L", "OLL", "PLL"], horizontal=True)
+    st.caption("Hold your cube with yellow on top and green in front.")
+    log = [t for t in db.get("training", []) if t["step"] == step]
+    cases = {} if step == "Cross" else {"F2L": f2l_algs, "OLL": lambda: OLL, "PLL": lambda: PLL}[step]()
+    if step in ("OLL", "PLL") and st.radio("Practice", ["Timed", "Recognition quiz"],
+                                           horizontal=True) == "Recognition quiz":
+        quiz(step, cases)
+        return
+
+    pool = list(cases)
+    if cases:
+        chosen = st.multiselect("Cases to practise (empty means all)", pool,
+                                format_func=lambda c: case_label(step, c), key=f"pick_{step}")
+        pool = chosen or pool
+        if st.toggle("Focus on my 5 slowest", key=f"slow_{step}"):
+            means = {}
+            for t in log:
+                if t["case"] in pool:
+                    means.setdefault(t["case"], []).append(t["time"])
+            slow = sorted(means, key=lambda c: -sum(means[c]) / len(means[c]))[:5]
+            if slow:
+                pool = slow
+            else:
+                st.info("Time a few cases first. Using all selected cases for now.")
+
+    key = f"drill_{step}"
+    if key not in ss or (cases and ss[key][0] not in pool):
+        if cases:
+            last = ss.get(f"last_{step}")
+            case = random.choice([c for c in pool if c != last] or pool)
+            auf = random.choice(["", " U", " U'", " U2"])
+            ss[key] = (case, inverse(cases[case]) + auf)
+        else:
+            ss[key] = ("cross", official_scramble("3x3"))
+        ss.n += 1
+    case, setup = ss[key]
+
+    st.markdown(f"**Set up from a solved cube:** `{setup}`")
+    st.image(net_svg(3, apply(3, setup), colors=TRAIN_COLORS))
+    st.write(f"Time only your **{step}**, then stop the timer.")
+
+    def finished(r):
+        attempt = {"step": step, "case": case, "time": r["time"], "ts": time.time()}
+        change(lambda d: d.setdefault("training", []).append(attempt))
+        ss[f"last_{step}"] = case
+        ss.pop(key, None)
+        ss.n += 1
+
+    speed_timer(f"train_{step}", ss.n, False, finished)
+    if st.button("Skip"):
+        ss[f"last_{step}"] = case
+        ss.pop(key)
+        st.rerun()
+    if st.toggle("Show solution", key=f"sol_{step}_{ss.n}"):
+        if cases:
+            st.write(f"{case_label(step, case)} (turn the top layer first if it doesn't line up)")
+            st.code(cases[case])
+        else:
+            st.code(solve_cross(setup, "D") or "Already solved")
+
+    if log:
+        last = log[-1]
+        name = "Cross" if step == "Cross" else case_label(step, last["case"])
+        st.subheader(f"Last: {fmt(last['time'])} ({name})")
+        st.button("Delete last time", on_click=lambda: change(lambda d: d.update(
+            training=[t for t in d["training"] if t["ts"] != last["ts"]])))
+        rows = {}
+        for t in log:
+            rows.setdefault(t["case"], []).append(t["time"])
+        table = [{"case": "Cross" if step == "Cross" else case_label(step, c), "tries": len(v),
+                  "best": min(v), "average": round(sum(v) / len(v), 2),
+                  "last 5 average": round(sum(v[-5:]) / len(v[-5:]), 2)} for c, v in rows.items()]
+        st.dataframe(pd.DataFrame(table).sort_values("average", ascending=False), hide_index=True)
+
+
+def quiz(step, cases):
+    key = f"quiz_{step}"
+
+    def deal(previous=None):
+        answer = random.choice([c for c in cases if c != previous])
+        options = random.sample([c for c in cases if c != answer], 3) + [answer]
+        random.shuffle(options)
+        auf = random.choice(["", " U", " U'", " U2"])
+        ss[key] = (answer, options, inverse(cases[answer]) + auf)
+
+    if key not in ss:
+        deal()
+    answer, options, setup = ss[key]
+    st.image(net_svg(3, apply(3, setup), 380, TRAIN_COLORS))
+    score = ss.setdefault(f"score_{step}", [0, 0])
+
+    def guess(choice):
+        score[0] += choice == answer
+        score[1] += 1
+        ss[f"said_{step}"] = (choice == answer, f"That was {case_label(step, answer)}: {cases[answer]}")
+        deal(answer)
+
+    for col, option in zip(st.columns(4), options):
+        col.button(case_label(step, option), on_click=guess, args=(option,), key=f"g{step}{option}")
+    if f"said_{step}" in ss:
+        ok, message = ss[f"said_{step}"]
+        (st.success if ok else st.error)(("Correct! " if ok else "Not quite. ") + message)
+    st.metric("Score", f"{score[0]} / {score[1]}")
+
+
 if page == "Race":
     race_page()
 
@@ -783,25 +1004,8 @@ elif page == "Daily challenge":
         show_scramble("3x3", scr)
         speed_timer("daily", ss.n, True, lambda r: record(r, "3x3", scr, "daily", session))
 
-elif page == "PLL trainer":
-    st.header("Name that PLL")
-    ss.setdefault("pll", random.choice(list(PLL)))
-    ss.setdefault("score", [0, 0])
-    st.image(net_svg(3, apply(3, inverse(PLL[ss.pll])), 380))
-    st.caption("Yellow is usually last; this trainer uses white as the last layer.")
-
-    def guess(choice):
-        ok = choice == ss.pll
-        ss.score = [ss.score[0] + ok, ss.score[1] + 1]
-        ss.feedback = (ok, f"That was {ss.pll}: {PLL[ss.pll]}")
-        ss.pll = random.choice([k for k in PLL if k != ss.pll])
-
-    for col, k in zip(st.columns(len(PLL)), PLL):
-        col.button(k, on_click=guess, args=(k,), key=f"g{k}")
-    if "feedback" in ss:
-        ok, msg = ss.feedback
-        (st.success if ok else st.error)(("Correct! " if ok else "Not quite. ") + msg)
-    st.metric("Score", f"{ss.score[0]} / {ss.score[1]}")
+elif page == "Trainers":
+    trainer_page()
 
 elif page == "Coach":
     st.header("Solve coach")
