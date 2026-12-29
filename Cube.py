@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import secrets
 import threading
 import time
@@ -358,6 +359,7 @@ export default function ({ data, parentElement, setTriggerValue }) {
   gtext.textContent = data.ghost ? 'Ghost to beat: ' + data.ghost.toFixed(2) : '';
   const stepHint = () => say(steps.length
     ? 'Tap when ' + steps[marks.length] + ' is done' : 'Any key or tap to stop');
+  if (data.theme) { pad.style.background = data.theme[0]; pad.style.color = data.theme[1]; }
   const idleHint = () => say(data.inspection
     ? 'Press space / tap to start inspection' : 'Hold space / finger, release to start');
   const colour = (c) => { clock.style.color = c || ''; };
@@ -458,7 +460,8 @@ def speed_timer(key, solve_id, inspection, on_solve, steps=(), ghost=None):
         if result:
             on_solve(result)
 
-    _timer(data={"id": solve_id, "inspection": inspection, "steps": list(steps), "ghost": ghost}, key=full_key, on_solve_change=fire)
+    _timer(data={"id": solve_id, "inspection": inspection, "steps": list(steps), "ghost": ghost,
+                "theme": THEMES.get(load_equipped("theme"))}, key=full_key, on_solve_change=fire)
 
 
 # ---------- app ----------
@@ -511,6 +514,22 @@ def save_event(name, spec):
         tmp = DATA.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         tmp.replace(DATA)
+
+
+def award(name, amount, why):
+    """Give tokens to any player."""
+    with shared()["lock"]:
+        data = load_all()
+        who = data["players"].get(name)
+        if who is None:
+            who = data["players"][name] = new_player()
+        who["tokens"] = who.get("tokens", 0) + amount
+        who["ledger"] = (who.get("ledger", []) + [[time.time(), amount, why]])[-30:]
+        tmp = DATA.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(DATA)
+    if name == ss.get("player"):
+        db.update(who)
 
 
 def clean_name(text):
@@ -832,18 +851,53 @@ ss = st.session_state
 ss.setdefault("n", 0)
 
 # ---------- player profiles ----------
-player = ss.get("player") or clean_name(st.query_params.get("player", ""))
+def hash_password(password, salt=None):
+    """Only a salted hash is saved, never the password itself."""
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000)
+    return f"{salt}:{digest.hex()}"
+
+
+def password_ok(password, saved):
+    return secrets.compare_digest(hash_password(password, saved.split(":")[0]), saved)
+
+
+def sign_in(name):
+    ss.player = st.query_params["player"] = name
+    st.rerun()
+
+
+player = ss.get("player")
+if not player:
+    everyone = load_all()["players"]
+    linked = clean_name(st.query_params.get("player", ""))
+    if linked and not everyone.get(linked, {}).get("pw"):
+        player = linked                # no password set, so the link is enough
 if not player:
     st.title("🧊 Who's cubing?")
-    names = list(load_all()["players"])
-    pick = st.selectbox("Existing player", names, index=None) if names else None
+    names = list(everyone)
+    pick = st.selectbox("Existing player", names, key="pick",
+                        index=names.index(linked) if linked in names else None) if names else None
     typed = st.text_input("Or type a new name", max_chars=20)
+    password = st.text_input("Password (leave empty if you don't want one)", type="password")
     if st.button("Start", type="primary"):
         chosen = clean_name(typed) or pick
-        if chosen:
-            ss.player = st.query_params["player"] = chosen
-            st.rerun()
-        st.warning("Pick or type a name.")
+        if not chosen:
+            st.warning("Pick or type a name.")
+        elif chosen in everyone and everyone[chosen].get("pw"):
+            if password_ok(password, everyone[chosen]["pw"]):
+                sign_in(chosen)
+            time.sleep(1)              # slows down guessing
+            st.error("Wrong password, or that name is already taken.")
+        else:
+            if chosen not in everyone and password:
+                with shared()["lock"]:
+                    data = load_all()
+                    data["players"].setdefault(chosen, {**new_player(), "pw": hash_password(password)})
+                    tmp = DATA.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(data))
+                    tmp.replace(DATA)
+            sign_in(chosen)
     st.stop()
 ss.player = st.query_params["player"] = player
 db = load_all()["players"].get(player, new_player())
@@ -864,9 +918,29 @@ def record(result, event, scr, mode, session, ghost=None):
                         f"You beat the ghost by {gap:.2f}s!" if gap > 0 else
                         f"The ghost won by {-gap:.2f}s.")
     previous = [value(s) for s in db["solves"] if s["event"] == event]
+    old_ao5 = best_average(previous, 5)
     change(lambda d: d["solves"].append(solve))
+    earned = []
     if previous and value(solve) < min(previous):
         ss.party = f"New {event} personal best: {fmt(value(solve))}"
+        earned.append((5, f"New {event} best single"))
+    new_ao5 = best_average(previous + [value(solve)], 5)
+    if old_ao5 is not None and new_ao5 < old_ao5:
+        earned.append((10, f"New {event} best ao5"))
+    today = dt.date.today().isoformat()
+    if streak() >= 2 and db.get("streak_paid") != today:
+        change(lambda d: d.update(streak_paid=today))
+        earned.append((2 * min(streak(), 7), f"{streak()}-day streak"))
+    if solve.get("beat_ghost") and ss.get("ghost_rival"):
+        key = f"{today} {ss.ghost_rival}"
+        if key not in db.get("ghosts_paid", []):
+            change(lambda d: d.update(ghosts_paid=(d.get("ghosts_paid", []) + [key])[-50:]))
+            earned.append((10, f"Beat {ss.ghost_rival}'s ghost"))
+    for amount, why in earned:
+        award(player, amount, why)
+        st.toast(f"+{amount} tokens: {why}", icon="🪙")
+    if earned:
+        ss.cheer = True
     ss.n += 1
     ss.pop("scr", None)
 
@@ -948,13 +1022,28 @@ def achievements():
 
 with st.sidebar:
     st.title("🧊 CubeArena")
-    st.write(f"Playing as **{player}**")
+    title = db.get("equipped", {}).get("title")
+    st.write(f"Playing as **{player}**" + (f" · *{title}*" if title else ""))
+    st.write(f"🪙 **{db.get('tokens', 0)}** tokens")
     if st.button("Switch player"):
         st.query_params.clear()
         ss.clear()
         st.rerun()
+    with st.expander("Change password" if db.get("pw") else "Set a password"):
+        with st.form("password_form", clear_on_submit=True):
+            current = st.text_input("Current password", type="password") if db.get("pw") else ""
+            fresh = st.text_input("New password", type="password")
+            again = st.text_input("New password again", type="password")
+            if st.form_submit_button("Save"):
+                if db.get("pw") and not password_ok(current, db["pw"]):
+                    st.error("Current password is wrong.")
+                elif len(fresh) < 4 or fresh != again:
+                    st.error("Use at least 4 characters, typed the same twice.")
+                else:
+                    change(lambda d: d.update(pw=hash_password(fresh)))
+                    st.success("Password saved.")
     page = st.radio("Mode", ["Timer", "Race", "Bot battle", "Daily challenge", "Trainers",
-                             "Coach", "Stats", "Mosaic", "Add events", "Trophies & data"])
+                             "Lessons", "Library", "Replay", "Coach", "Stats", "Goals", "Shop", "Mosaic", "Add events", "Trophies & data"])
     own = custom_events()
     groups = list(BUILT_IN) + (["My events"] if own else [])
     group = st.selectbox("Category", groups)
@@ -1044,6 +1133,7 @@ def pick_ghost(event):
         if name != player and best < math.inf:
             options[f"{name}'s best"] = best
     choice = st.selectbox("Ghost race", list(options), key="ghost_choice") if len(options) > 1 else "Off"
+    ss.ghost_rival = choice[:-7] if choice.endswith("'s best") else None
     return options.get(choice)
 
 
@@ -1078,15 +1168,56 @@ def solve_report():
 
 
 def next_round(room):
-    """Score the finished round and deal a new scramble. Call with the lock held."""
-    finished = {p: t for p, t in room["times"].items() if not math.isinf(t)}
+    """Score the finished solve and deal a new scramble. Call with the lock held."""
+    times = room["times"]
+    contested = len(times) >= 2
+    finished = {p: t for p, t in times.items() if not math.isinf(t)}
     if finished:
         fastest = min(finished.values())
         for p, t in finished.items():
             if t == fastest and p in room["wins"]:
                 room["wins"][p] += 1
-    room["last"] = dict(room["times"])
+                if contested:
+                    award(p, 5, "Won a race solve")
+    room["last"] = dict(times)
+    if room.get("rounds"):
+        heat = room["heat"]
+        length = max((len(v) for v in heat.values()), default=0)
+        for p in room["wins"]:          # late joiners get DNFs for missed solves
+            row = heat.setdefault(p, [math.inf] * length)
+            row.append(times.get(p, math.inf))
+        if length + 1 == 5:
+            results = {p: average(heat[p], 5) for p in room["wins"]}
+            for p, result in results.items():
+                if not math.isinf(result):
+                    beaten = sum(other > result for q, other in results.items() if q != p)
+                    room["points"][p] = room["points"].get(p, 0) + beaten
+            room["history"].append(results)
+            room["heat"] = {}
+            if len(room["history"]) == room["rounds"] and len(room["wins"]) >= 2:
+                top = max(room["points"].values(), default=0)
+                room["champions"] = [p for p, v in room["points"].items() if v == top and top > 0]
+                for p in room["champions"]:
+                    award(p, 50, "Won a tournament")
     room.update(times={}, round=room["round"] + 1, scr=new_scramble(room["event"]))
+
+
+def tournament_table(room):
+    done = len(room["history"])
+    over = done >= room["rounds"]
+    st.subheader("Final standings" if over else
+                 f"Tournament: round {done + 1} of {room['rounds']}, solve "
+                 f"{max((len(v) for v in room['heat'].values()), default=0) + 1} of 5")
+    rows = []
+    for p in sorted(room["wins"], key=lambda p: -room["points"].get(p, 0)):
+        row = {"player": p, "points": room["points"].get(p, 0)}
+        for i, results in enumerate(room["history"], 1):
+            row[f"round {i} ao5"] = fmt(results[p]) if p in results else "-"
+        rows.append(row)
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+    if over:
+        winners = " and ".join(room.get("champions", [])) or "Nobody"
+        st.success(f"🏆 {winners} won the tournament!")
 
 
 @st.fragment(run_every=2)
@@ -1103,9 +1234,18 @@ def scoreboard(code, seen_round):
             done = p in room["times"]
             now = fmt(room["times"][p]) if done and everyone else "done ✅" if done else "solving..."
             last = fmt(room["last"][p]) if p in room["last"] else "-"
-            rows.append({"player": p, "wins": wins, "this round": now, "last round": last})
+            rows.append({"player": p, "wins": wins, "this solve": now, "last solve": last})
     st.dataframe(pd.DataFrame(rows), hide_index=True)
-    label = "Next round" if everyone else "End round now (missing players get no time)"
+    if room.get("rounds"):
+        tournament_table(room)
+        if len(room["history"]) >= room["rounds"]:
+            if st.button("Start a new tournament"):
+                with shared()["lock"]:
+                    room.update(history=[], points={}, heat={}, champions=[], times={},
+                                round=room["round"] + 1)
+                st.rerun(scope="app")
+            return
+    label = "Next solve" if everyone else "End round now (missing players get no time)"
     if st.button(label, key="advance"):
         with shared()["lock"]:
             if room["round"] == seen_round:
@@ -1120,10 +1260,14 @@ def race_page():
         st.header("Race friends")
         code = clean_name(st.text_input("Room name", max_chars=20)).lower()
         st.caption(f"A new room uses the event in the sidebar ({event}).")
+        style = st.radio("Format", ["Single solves", "Tournament (rounds of 5)"], horizontal=True)
+        rounds = st.number_input("Rounds", 1, 5, 3) if style.startswith("Tournament") else 0
         if st.button("Create or join", type="primary") and code:
             with shared()["lock"]:
                 room = rooms.setdefault(code, {"event": event, "scr": new_scramble(event),
-                                               "round": 1, "times": {}, "last": {}, "wins": {}})
+                                               "round": 1, "times": {}, "last": {}, "wins": {},
+                                               "rounds": int(rounds), "heat": {}, "points": {},
+                                               "history": []})
                 room["wins"].setdefault(player, 0)
             ss.room = code
             st.rerun()
@@ -1133,7 +1277,7 @@ def race_page():
         room["wins"].setdefault(player, 0)
         number, scr, ev = room["round"], room["scr"], room["event"]
         submitted = player in room["times"]
-    st.header(f"Room {code} · {ev} · round {number}")
+    st.header(f"Room {code} · {ev} · solve {number}")
 
     def submit(r):
         with shared()["lock"]:
@@ -1141,6 +1285,16 @@ def race_page():
                 room["times"].setdefault(player, value(r))
         record(r, ev, scr, "race", session)
 
+    if room.get("rounds") and len(room["history"]) >= room["rounds"]:
+        scoreboard(code, number)
+        if st.button("Leave room"):
+            ss.pop("room")
+            with shared()["lock"]:
+                room["wins"].pop(player, None)
+                if not room["wins"]:
+                    rooms.pop(code, None)
+            st.rerun()
+        return
     show_scramble(ev, scr)
     if submitted:
         st.success("Time sent. Waiting for the others.")
@@ -1290,7 +1444,7 @@ def trainer_page():
     if st.toggle("Show solution", key=f"sol_{step}_{ss.n}"):
         if cases:
             st.write(f"{case_label(step, case)} (turn the top layer first if it doesn't line up)")
-            st.code(cases[case])
+            st.code(my_alg(step, case))
         else:
             st.code(solve_cross(setup, "D") or "Already solved")
 
@@ -1337,6 +1491,320 @@ def quiz(step, cases):
         ok, message = ss[f"said_{step}"]
         (st.success if ok else st.error)(("Correct! " if ok else "Not quite. ") + message)
     st.metric("Score", f"{score[0]} / {score[1]}")
+
+
+# ---------- shop, sounds and replay ----------
+THEMES = {"Neon": ["#0b0b1a", "#39ff88"], "Ocean": ["#06324f", "#bfefff"],
+          "Sunset": ["#4a1942", "#ffb36b"], "Gold": ["#1f1a0a", "#ffd700"]}
+SOUNDS = {"Chime": [660, 880], "Arcade": [330, 440, 550, 880], "Fanfare": [523, 523, 523, 784, 1047]}
+TITLES = {"Speedster": 60, "Algorithm Wizard": 120, "Cube Legend": 300}
+PRICES = {"theme": {"Neon": 40, "Ocean": 40, "Sunset": 80, "Gold": 200},
+          "sound": {"Chime": 20, "Arcade": 60, "Fanfare": 100}, "title": TITLES}
+
+_sound = st.components.v2.component(
+    "victory_sound", html="<span></span>",
+    js="""
+export default function ({ data, parentElement }) {
+  if (parentElement.played === data.id) return;
+  parentElement.played = data.id;
+  const audio = new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+  data.notes.forEach((freq, i) => {
+    const osc = audio.createOscillator(), gain = audio.createGain();
+    const at = audio.currentTime + i * 0.13;
+    osc.type = 'triangle'; osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.15, at);
+    gain.gain.exponentialRampToValueAtTime(0.001, at + 0.25);
+    osc.connect(gain).connect(audio.destination);
+    osc.start(at); osc.stop(at + 0.26);
+  });
+  setTimeout(() => audio.close(), 1500);
+}
+""")
+
+_replay = st.components.v2.component(
+    "replay",
+    html='<div id="cube"></div><div id="moves"></div><div id="ctl">'
+         '<button id="first">Start</button><button id="back">Back</button>'
+         '<button id="play">Play</button><button id="next">Next</button>'
+         '<label>Speed <input id="speed" type="range" min="1" max="8" value="3"></label></div>',
+    css="""
+#cube svg{max-width:100%;height:auto}
+#moves,#ctl{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;color:var(--st-text-color)}
+#moves span{font:15px monospace;padding:2px 5px;border-radius:4px}
+#moves span.on{background:#7048e8;color:white}
+button{padding:6px 14px;cursor:pointer}
+""",
+    js="""
+export default function ({ data, parentElement }) {
+  const q = (id) => parentElement.querySelector('#' + id);
+  let i = 0, timer = 0;
+  q('moves').replaceChildren(...data.moves.map((m) => {
+    const tag = document.createElement('span'); tag.textContent = m; return tag;
+  }));
+  const show = () => {
+    q('cube').innerHTML = data.frames[i];
+    [...q('moves').children].forEach((tag, k) => tag.classList.toggle('on', k === i - 1));
+  };
+  const stop = () => { clearInterval(timer); timer = 0; q('play').textContent = 'Play'; };
+  const go = (k) => { i = Math.max(0, Math.min(data.moves.length, k)); show(); };
+  q('first').onclick = () => { stop(); go(0); };
+  q('back').onclick = () => { stop(); go(i - 1); };
+  q('next').onclick = () => { stop(); go(i + 1); };
+  q('play').onclick = () => {
+    if (timer) return stop();
+    if (i >= data.moves.length) go(0);
+    q('play').textContent = 'Pause';
+    timer = setInterval(() => { go(i + 1); if (i >= data.moves.length) stop(); },
+                        1000 / Number(q('speed').value));
+  };
+  show();
+  return stop;
+}
+""")
+
+
+def load_equipped(kind):
+    return db.get("equipped", {}).get(kind)
+
+
+def play_sound(name):
+    if name in SOUNDS:
+        _sound(data={"notes": SOUNDS[name], "id": time.time()}, key="victory_sound")
+
+
+def parse_alg(text):
+    """Return a clean move string, or None if something isn't a cube move."""
+    moves = []
+    for token in text.replace("(", " ").replace(")", " ").replace("\u2019", "'").split():
+        token = token.replace("2'", "2")
+        if not re.fullmatch(r"([URFDLB]w?|[urfdlbMESxyz])(2|')?", token):
+            return None
+        moves.append(token)
+    return " ".join(moves)
+
+
+def solves_case(step, case, alg):
+    """Does `alg` really solve this case (turning the top layer first is allowed)?"""
+    standard = {"F2L": f2l_algs(), "OLL": OLL, "PLL": PLL}[step][case]
+    solved = apply(3, "")
+    lower = [i for i in range(54) if i // 9 == 3 or (i // 9 != 0 and i % 9 >= 3)]
+    start = apply(3, inverse(standard))
+    for before in ("", "U", "U2", "U'"):
+        for after in ("", "y", "y'", "y2"):
+            end = apply(3, f"{before} {alg} {after}", start)
+            if step == "PLL":
+                if any(apply(3, turn, end) == solved for turn in ("", "U", "U2", "U'")):
+                    return True
+            elif all(end[i] == solved[i] for i in lower) and (step == "F2L" or end[:9] == solved[:9]):
+                return True
+    return False
+
+
+def my_alg(step, case):
+    standard = {"F2L": f2l_algs, "OLL": lambda: OLL, "PLL": lambda: PLL}[step]()[case]
+    return db.get("algs", {}).get(f"{step} {case}", standard)
+
+
+def show_replay(n, setup, alg, colors, key):
+    state = apply(n, setup)
+    frames = [net_svg(n, state, 360, colors or COLORS)]
+    for move in alg.split():
+        state = apply(n, move, state)
+        frames.append(net_svg(n, state, 360, colors or COLORS))
+    _replay(data={"moves": alg.split(), "frames": frames}, key=key)
+
+
+def replay_page():
+    st.header("Solve replay")
+    source = st.radio("Play", ["A scramble of mine", "A case solution", "Any moves"], horizontal=True)
+    if source == "A scramble of mine":
+        mine_cubes = [x for x in db["solves"] if x["event"] in EVENTS and x["scramble"]][-30:][::-1]
+        if not mine_cubes:
+            st.info("Do a cube solve first.")
+            return
+        pick = st.selectbox("Solve", range(len(mine_cubes)), format_func=lambda i:
+                            f"{mine_cubes[i]['event']} · {fmt(value(mine_cubes[i]))}")
+        solve = mine_cubes[pick]
+        alg = parse_alg(solve["scramble"])
+        if alg is None:
+            st.warning("This scramble uses notation the replay can't play.")
+            return
+        st.caption("This plays the scramble. The app doesn't see the moves you made while solving.")
+        show_replay(EVENTS[solve["event"]][0], "", alg, None, f"rp_{solve['ts']}")
+    elif source == "A case solution":
+        step = st.radio("Step", ["F2L", "OLL", "PLL"], horizontal=True)
+        cases = {"F2L": f2l_algs, "OLL": lambda: OLL, "PLL": lambda: PLL}[step]()
+        case = st.selectbox("Case", list(cases), format_func=lambda c: case_label(step, c))
+        alg = my_alg(step, case)
+        setup = inverse(alg)
+        st.code(alg)
+        show_replay(3, setup, alg, TRAIN_COLORS, f"rp_{step}_{case}_{alg}")
+    else:
+        alg = parse_alg(st.text_input("Moves", "R U R' U'"))
+        if not alg:
+            st.warning("Use moves like R U' F2 Rw M x.")
+        else:
+            show_replay(3, "", " ".join(alg.split()[:200]), TRAIN_COLORS, f"rp_{alg}")
+
+
+def library_page():
+    st.header("Algorithm library")
+    step = st.radio("Set", ["OLL", "PLL", "F2L"], horizontal=True)
+    cases = {"F2L": f2l_algs, "OLL": lambda: OLL, "PLL": lambda: PLL}[step]()
+    status = db.get("status", {})
+    learned = sum(status.get(f"{step} {c}") == "Learned" for c in cases)
+    st.progress(learned / len(cases), text=f"{learned} of {len(cases)} learned")
+    show = st.radio("Show", ["All", "New", "Learning", "Learned"], horizontal=True)
+    listed = [c for c in cases if show == "All" or status.get(f"{step} {c}", "New") == show]
+    if not listed:
+        st.info("Nothing here yet.")
+        return
+    case = st.selectbox("Case", listed, format_func=lambda c: case_label(step, c))
+    key = f"{step} {case}"
+    alg = my_alg(step, case)
+    st.image(net_svg(3, apply(3, inverse(cases[case])), 340, TRAIN_COLORS))
+    st.code(alg)
+    now = status.get(key, "New")
+    choice = st.radio("Progress", ["New", "Learning", "Learned"], horizontal=True,
+                      index=["New", "Learning", "Learned"].index(now), key=f"st_{key}")
+    if choice != now:
+        change(lambda d: d.setdefault("status", {}).update({key: choice}))
+        st.rerun()
+    typed = st.text_input("Use my own algorithm instead", key=f"alg_{key}")
+    if st.button("Save my algorithm"):
+        own = parse_alg(typed)
+        if own and solves_case(step, case, own):
+            change(lambda d: d.setdefault("algs", {}).update({key: own}))
+            st.rerun()
+        st.error("That doesn't solve this case. Check the moves.")
+    if key in db.get("algs", {}) and st.button("Go back to the standard algorithm"):
+        change(lambda d: d["algs"].pop(key, None))
+        st.rerun()
+
+
+# title, explanation, moves to show
+LESSONS = [
+    ("1. White cross", "Hold white on the bottom. First put the four white edges around the yellow "
+     "centre (a 'daisy'). Then match each edge's side colour to its centre and turn that face twice.",
+     "F2"),
+    ("2. White corners", "Put a white corner above its slot, at front-right. Repeat these moves until "
+     "it drops in with white facing down.", "R U R' U'"),
+    ("3. Middle layer", "Find a top edge with no yellow. Match its front colour to the centre. If it "
+     "belongs on the right, do these moves. For the left, use: U' L' U L U F U' F'",
+     "U R U' R' U' F' U F"),
+    ("4. Yellow cross", "Make a yellow cross on top. Hold a line flat, or an L in the back-left, and "
+     "do these moves. With only a dot, do them, then look again.", "F R U R' U' F'"),
+    ("5. Line up the yellow edges", "Turn the top until two edges match their centres. Hold them at "
+     "the back and right (or front and back), then do these moves. Repeat if needed.",
+     "R U R' U R U2 R' U"),
+    ("6. Place the yellow corners", "Find a corner already in its right place and hold it at "
+     "front-right-top. Do these moves until all four are in place. With none, do them once first.",
+     "U R U' L' U R' U' L"),
+    ("7. Twist the last corners", "With an unsolved corner at front-right-top, repeat these moves "
+     "until yellow faces up. Turn only the TOP to bring the next one. The cube looks broken "
+     "until the last corner is done.", "R' D' R D"),
+]
+
+
+def lessons_page():
+    st.header("Learn to solve")
+    st.caption("Beginner method. Yellow on top, white on the bottom, green in front to start.")
+    number = st.selectbox("Lesson", range(len(LESSONS)), format_func=lambda i: LESSONS[i][0])
+    title, text, alg = LESSONS[number]
+    st.subheader(title)
+    st.write(text)
+    st.code(alg)
+    st.caption("Watch what the moves do:")
+    show_replay(3, "", alg, TRAIN_COLORS, f"lesson_{number}")
+
+
+def goal_value(event, kind):
+    times = [value(x) for x in db["solves"] if x["event"] == event]
+    best = min(times, default=math.inf) if kind == "single" else best_average(times, int(kind[2:]))
+    return None if best is None or math.isinf(best) else best
+
+
+def goals_page():
+    st.header("Goals")
+    st.caption(f"Set a target for {event} (change the event in the sidebar). Reaching it pays 30 tokens.")
+    a, b, c = st.columns(3)
+    kind = a.selectbox("Measure", ["single", "ao5", "ao12"], index=1)
+    current = goal_value(event, kind)
+    target = b.number_input("Beat (seconds)", 0.5, 3600.0, 30.0)
+    due = c.date_input("By", dt.date.today() + dt.timedelta(60), min_value=dt.date.today())
+    if st.button("Add goal", type="primary"):
+        if current is not None and current < target:
+            st.warning(f"You've already done that: your best is {fmt(current)}.")
+        else:
+            goal = {"id": time.time(), "event": event, "kind": kind, "target": target,
+                    "due": due.isoformat(), "start": current, "done": None}
+            change(lambda d: d.setdefault("goals", []).append(goal))
+    for goal in db.get("goals", []):
+        best = goal_value(goal["event"], goal["kind"])
+        late = dt.date.today().isoformat() > goal["due"]
+        if not goal["done"] and not late and best is not None and best < goal["target"]:
+            goal["done"] = dt.date.today().isoformat()
+            change(lambda d: [g.update(done=goal["done"]) for g in d["goals"] if g["id"] == goal["id"]])
+            award(player, 30, "Reached a goal")
+            st.balloons()
+        start = goal["start"] or best
+        if goal["done"]:
+            share, note = 1.0, f"done on {goal['done']}"
+        else:
+            share = 0.0
+            if best is not None and start and start > goal["target"]:
+                share = max(0.0, min(0.99, (start - best) / (start - goal["target"])))
+            note = f"best so far {fmt(best)}" + (" · past the date" if late else f" · by {goal['due']}")
+        left, right = st.columns([5, 1])
+        left.progress(share, text=f"{goal['event']} {goal['kind']} under {fmt(goal['target'])}: {note}")
+        right.button("Remove", key=f"goal_{goal['id']}", on_click=change, args=(
+            lambda d, i=goal["id"]: d.update(goals=[g for g in d["goals"] if g["id"] != i]),))
+
+
+def buy(kind, name, price):
+    with shared()["lock"]:
+        fresh = load_all()["players"].get(player, new_player())
+        owned = fresh.get("owned", [])
+        if f"{kind}:{name}" in owned or fresh.get("tokens", 0) < price:
+            return
+        award(player, -price, f"Bought {name}")
+        change(lambda d: d.update(owned=owned + [f"{kind}:{name}"],
+                                  equipped={**d.get("equipped", {}), kind: name}))
+
+
+def equip(kind, name):
+    change(lambda d: d.update(equipped={**d.get("equipped", {}), kind: name}))
+
+
+def shop_page():
+    st.header("Token shop")
+    st.metric("Your tokens", f"{db.get('tokens', 0)} 🪙")
+    st.caption("Earn tokens: win a race solve (5), win a tournament (50), beat a bot (10) or a "
+               "friend's ghost (10, once a day each), new best single (5) or ao5 (10), reach a goal "
+               "(30), and keep a streak of 2+ days (up to 14 a day).")
+    for kind, heading in (("theme", "Timer themes"), ("sound", "Victory sounds"), ("title", "Titles")):
+        st.subheader(heading)
+        for name, price in PRICES[kind].items():
+            left, middle, right = st.columns([3, 2, 2])
+            left.write(name)
+            if kind == "theme":
+                bg, fg = THEMES[name]
+                left.markdown(f"<div style='background:{bg};color:{fg};padding:4px 10px;border-radius:6px;"
+                              f"width:90px;font-family:monospace'>12.34</div>", unsafe_allow_html=True)
+            if kind == "sound" and middle.button("Listen", key=f"hear_{name}"):
+                play_sound(name)
+            if f"{kind}:{name}" not in db.get("owned", []):
+                right.button(f"Buy · {price} 🪙", key=f"buy_{name}", on_click=buy,
+                             args=(kind, name, price), disabled=db.get("tokens", 0) < price)
+            elif load_equipped(kind) == name:
+                right.button("Stop using", key=f"off_{name}", on_click=equip, args=(kind, None))
+            else:
+                right.button("Use", key=f"use_{name}", on_click=equip, args=(kind, name))
+    if db.get("ledger"):
+        st.subheader("Recent")
+        for when, amount, why in reversed(db["ledger"][-10:]):
+            st.write(f"{amount:+} 🪙 · {why} · {dt.date.fromtimestamp(when)}")
 
 
 if page == "Race":
@@ -1406,6 +1874,9 @@ elif page == "Bot battle":
                 d["battles"].append({"bot": name, "won": victory, "ts": time.time()})
             change(finish)
             if victory:
+                award(player, 10, f"Beat {name}")
+                ss.cheer = True
+            if victory:
                 ss.party = f"You beat {name}!"
 
     st.subheader(f"You {match['you']} : {match['them']} {name}")
@@ -1435,6 +1906,21 @@ elif page == "Daily challenge":
 
 elif page == "Trainers":
     trainer_page()
+
+elif page == "Lessons":
+    lessons_page()
+
+elif page == "Library":
+    library_page()
+
+elif page == "Replay":
+    replay_page()
+
+elif page == "Goals":
+    goals_page()
+
+elif page == "Shop":
+    shop_page()
 
 elif page == "Mosaic":
     mosaic_page()
@@ -1587,3 +2073,6 @@ else:
             out.setdefault(f"session{s['session']}", []).append(
                 [[pen, round(s["time"] * 1000)], s["scramble"], "", int(s["ts"])])
     st.download_button(f"Export {event} for csTimer", json.dumps(out), "cubearena_cstimer.txt")
+
+if ss.pop("cheer", False):
+    play_sound(load_equipped("sound"))
