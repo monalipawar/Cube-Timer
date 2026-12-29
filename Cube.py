@@ -2,6 +2,7 @@
 import datetime as dt
 import hashlib
 import heapq
+import io
 import json
 import math
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from PIL import Image, ImageDraw, ImageOps
 
 st.set_page_config(page_title="CubeArena", page_icon="🧊", layout="wide")
 
@@ -328,13 +330,16 @@ def f2l_algs():
 # ---------- timer component ----------
 _timer = st.components.v2.component(
     "speed_timer",
-    html='<div id="pad" tabindex="0"><div id="clock">0.00</div><div id="hint"></div></div>',
+    html='<div id="pad" tabindex="0"><div id="clock">0.00</div><div id="hint"></div><div id="ghost" hidden><div id="bar"></div></div><div id="gtext"></div></div>',
     css="""
 #pad{border:2px solid var(--st-border-color,#8884);border-radius:16px;padding:36px 8px;
  text-align:center;user-select:none;touch-action:none;cursor:pointer;outline:none;
  color:var(--st-text-color);font-family:var(--st-font,sans-serif)}
 #clock{font:700 clamp(56px,13vw,112px)/1.1 monospace}
 #hint{opacity:.7}
+#ghost{height:14px;margin:14px 8% 4px;border-radius:7px;background:#8883;overflow:hidden}
+#ghost[hidden]{display:none}
+#bar{height:100%;width:0;background:#7048e8}
 """,
     js="""
 export default function ({ data, parentElement, setTriggerValue }) {
@@ -344,6 +349,15 @@ export default function ({ data, parentElement, setTriggerValue }) {
   const hint = parentElement.querySelector('#hint');
   let state = 'idle', t0 = 0, inspect0 = 0, penalty = 'OK', raf = 0, hold = 0, wait = false;
   const say = (text) => { hint.textContent = text; };
+  const steps = data.steps || [];
+  let marks = [];
+  const bar = parentElement.querySelector('#bar');
+  const gtext = parentElement.querySelector('#gtext');
+  parentElement.querySelector('#ghost').hidden = !data.ghost;
+  bar.style.width = '0';
+  gtext.textContent = data.ghost ? 'Ghost to beat: ' + data.ghost.toFixed(2) : '';
+  const stepHint = () => say(steps.length
+    ? 'Tap when ' + steps[marks.length] + ' is done' : 'Any key or tap to stop');
   const idleHint = () => say(data.inspection
     ? 'Press space / tap to start inspection' : 'Hold space / finger, release to start');
   const colour = (c) => { clock.style.color = c || ''; };
@@ -351,7 +365,14 @@ export default function ({ data, parentElement, setTriggerValue }) {
 
   function tick() {
     const now = performance.now();
-    if (state === 'running') clock.textContent = ((now - t0) / 1000).toFixed(2);
+    if (state === 'running') {
+      const run = (now - t0) / 1000;
+      clock.textContent = run.toFixed(2);
+      if (data.ghost) {
+        bar.style.width = Math.min(100, 100 * run / data.ghost) + '%';
+        if (run > data.ghost) gtext.textContent = 'The ghost has finished!';
+      }
+    }
     else if (inspect0) {
       const e = (now - inspect0) / 1000;
       penalty = e > 17 ? 'DNF' : e > 15 ? '+2' : 'OK';
@@ -361,11 +382,18 @@ export default function ({ data, parentElement, setTriggerValue }) {
   }
   function down() {
     if (state === 'running') {
-      const time = (performance.now() - t0) / 1000;
+      const now = performance.now();
+      if (marks.length < steps.length - 1) {
+        if (now - (marks.length ? marks[marks.length - 1] : t0) > 150) marks.push(now);
+        stepHint(); return;
+      }
+      const time = (now - t0) / 1000;
+      const splits = steps.length
+        ? [...marks, now].map((m, i, all) => Math.round((m - (i ? all[i - 1] : t0)) / 10) / 100) : [];
       cancelAnimationFrame(raf);
       clock.textContent = time.toFixed(2);
       state = 'done'; wait = true; say('Saving...');
-      setTriggerValue('solve', { time: Math.floor(time * 100) / 100, penalty, id: data.id });
+      setTriggerValue('solve', { time: Math.floor(time * 100) / 100, penalty, splits, id: data.id });
       return;
     }
     if (state === 'done' || wait) return;
@@ -381,8 +409,8 @@ export default function ({ data, parentElement, setTriggerValue }) {
     clearTimeout(hold);
     if (state === 'ready') {
       cancelAnimationFrame(raf);
-      t0 = performance.now(); inspect0 = 0; state = 'running';
-      colour(); say('Any key or tap to stop'); tick();
+      t0 = performance.now(); inspect0 = 0; state = 'running'; marks = [];
+      colour(); stepHint(); tick();
     } else if (state === 'holding') { state = 'idle'; colour(); }
   }
   // Only real text entry blocks the timer; a focused radio or closed dropdown doesn't.
@@ -421,7 +449,7 @@ export default function ({ data, parentElement, setTriggerValue }) {
 )
 
 
-def speed_timer(key, solve_id, inspection, on_solve):
+def speed_timer(key, solve_id, inspection, on_solve, steps=(), ghost=None):
     # A new key per solve gives a fresh timer.
     full_key = f"{key}_{solve_id}"
 
@@ -430,7 +458,7 @@ def speed_timer(key, solve_id, inspection, on_solve):
         if result:
             on_solve(result)
 
-    _timer(data={"id": solve_id, "inspection": inspection}, key=full_key, on_solve_change=fire)
+    _timer(data={"id": solve_id, "inspection": inspection, "steps": list(steps), "ghost": ghost}, key=full_key, on_solve_change=fire)
 
 
 # ---------- app ----------
@@ -821,9 +849,20 @@ ss.player = st.query_params["player"] = player
 db = load_all()["players"].get(player, new_player())
 
 
-def record(result, event, scr, mode, session):
+STEPS = ["Cross", "F2L", "OLL", "PLL"]
+
+
+def record(result, event, scr, mode, session, ghost=None):
     solve = {"time": result["time"], "penalty": result["penalty"], "event": event,
              "scramble": scr, "mode": mode, "session": session, "ts": time.time()}
+    if result.get("splits"):
+        solve["splits"] = result["splits"]
+    if ghost:
+        gap = ghost - value(solve)
+        solve["beat_ghost"] = gap > 0
+        ss.ghost_msg = (gap > 0, "The ghost wins this one." if math.isinf(gap) else
+                        f"You beat the ghost by {gap:.2f}s!" if gap > 0 else
+                        f"The ghost won by {-gap:.2f}s.")
     previous = [value(s) for s in db["solves"] if s["event"] == event]
     change(lambda d: d["solves"].append(solve))
     if previous and value(solve) < min(previous):
@@ -850,6 +889,47 @@ def streak():
     return count
 
 
+# name, goal, bonus XP
+QUESTS = [("Do 50 solves", 50, 200), ("Solve on 4 different days", 4, 150),
+          ("Time 20 trainer cases", 20, 100), ("Beat the ghost 3 times", 3, 100),
+          ("Finish 3 daily challenges", 3, 150)]
+
+
+def week_of(ts):
+    return tuple(dt.date.fromtimestamp(ts).isocalendar()[:2])
+
+
+def quest_weeks():
+    """{(year, week): progress for each quest}, worked out from your history."""
+    weeks = {}
+
+    def bucket(ts):
+        return weeks.setdefault(week_of(ts), {"solves": 0, "days": set(), "train": 0,
+                                              "ghost": 0, "daily": 0})
+
+    for s in db["solves"]:
+        if s["mode"] == "import":
+            continue
+        week = bucket(s["ts"])
+        week["solves"] += 1
+        week["days"].add(dt.date.fromtimestamp(s["ts"]))
+        week["ghost"] += bool(s.get("beat_ghost"))
+        week["daily"] += s["mode"] == "daily"
+    for t in db.get("training", []):
+        bucket(t["ts"])["train"] += 1
+    return {k: [w["solves"], len(w["days"]), w["train"], w["ghost"], w["daily"]]
+            for k, w in weeks.items()}
+
+
+def quest_xp():
+    return sum(xp for progress in quest_weeks().values()
+               for done, (_, goal, xp) in zip(progress, QUESTS) if done >= goal)
+
+
+def this_week():
+    return quest_weeks().get(week_of(time.time()), [0] * len(QUESTS))
+
+
 def achievements():
     solves = db["solves"]
     three = [value(s) for s in solves if s["event"] == "3x3"]
@@ -874,7 +954,7 @@ with st.sidebar:
         ss.clear()
         st.rerun()
     page = st.radio("Mode", ["Timer", "Race", "Bot battle", "Daily challenge", "Trainers",
-                             "Coach", "Stats", "Add events", "Trophies & data"])
+                             "Coach", "Stats", "Mosaic", "Add events", "Trophies & data"])
     own = custom_events()
     groups = list(BUILT_IN) + (["My events"] if own else [])
     group = st.selectbox("Category", groups)
@@ -883,7 +963,7 @@ with st.sidebar:
                          key=f"event_{group}")
     session = st.number_input("Session", 1, 15, 1)
     inspection = st.toggle("15s inspection", value=False)
-    xp = sum(map(xp_for, db["solves"]))
+    xp = sum(map(xp_for, db["solves"])) + quest_xp()
     level = int((xp / 50) ** 0.5) + 1
     low, high = 50 * (level - 1) ** 2, 50 * level ** 2
     st.progress((xp - low) / (high - low), text=f"Level {level} · {xp} XP")
@@ -894,6 +974,8 @@ with st.sidebar:
         c2.metric("Elo", db["elo"])
     else:
         c2.caption(f"Do 25 solves to see your Elo ({done}/25)")
+    finished = sum(done >= goal for done, (_, goal, _) in zip(this_week(), QUESTS))
+    st.caption(f"Weekly quests: {finished}/{len(QUESTS)} done")
 
 if "party" in ss:
     st.balloons()
@@ -945,10 +1027,37 @@ def delete(solve):
     change(lambda d: d.update(solves=[s for s in d["solves"] if s["ts"] != solve["ts"]]))
 
 
+def pick_ghost(event):
+    """Let the player choose a time to race; returns seconds or None."""
+    def times(solves):
+        return [value(s) for s in solves if s["event"] == event]
+
+    options = {"Off": None}
+    own = times(db["solves"])
+    if own and min(own) < math.inf:
+        options["My best"] = min(own)
+    recent = average(own, 5)
+    if recent and recent < math.inf:
+        options["My current ao5"] = recent
+    for name, other in load_all()["players"].items():
+        best = min(times(other["solves"]), default=math.inf)
+        if name != player and best < math.inf:
+            options[f"{name}'s best"] = best
+    choice = st.selectbox("Ghost race", list(options), key="ghost_choice") if len(options) > 1 else "Off"
+    return options.get(choice)
+
+
+def split_averages():
+    """Average seconds per step over solves that have splits."""
+    rows = [s["splits"] for s in mine() if len(s.get("splits", [])) == 4 and s["penalty"] != "DNF"]
+    return (len(rows), [sum(col) / len(rows) for col in zip(*rows)]) if rows else (0, [])
+
+
 COACH_RULES = (
     "You are a friendly speedcubing coach. Base claims about the solver on the data given. "
-    "You only see times, penalties and scrambles, not the moves made, so never claim to know "
-    "which step was slow; suggest how to find out. Use the computed averages as given. Be brief."
+    "You see times, penalties, scrambles and sometimes step splits, but not the moves made. "
+    "Judge which step is slow only from split data; without it, suggest turning on Step splits. "
+    "Use the computed averages as given. Be brief."
 )
 
 
@@ -959,6 +1068,10 @@ def solve_report():
     for size in (5, 12, 100):
         lines.append(f"Current ao{size}: {fmt(average(times, size))}. "
                      f"Best ao{size}: {fmt(best_average(times, size))}.")
+    count, averages = split_averages()
+    if count:
+        lines.append(f"Step split averages over {count} solves: "
+                     + ", ".join(f"{n} {a:.2f}s" for n, a in zip(STEPS, averages)))
     lines.append("Last 50 solves, oldest first (time | penalty | scramble):")
     lines += [f"{fmt(value(s))} | {s['penalty']} | {s['scramble']}" for s in mine()[-50:]]
     return "\n".join(lines)
@@ -1052,6 +1165,68 @@ def case_label(step, case):
     return case if step == "PLL" else f"{step} {case}"
 
 
+def case_weights(cases, log):
+    """Higher weight for unseen, slow and not-recently-practised cases."""
+    overall = sum(t["time"] for t in log) / len(log) if log else 1
+    weights = []
+    for case in cases:
+        tries = [t for t in log if t["case"] == case]
+        if not tries:
+            weights.append(3.0)
+            continue
+        recent = [t["time"] for t in tries[-5:]]
+        slowness = (sum(recent) / len(recent) / max(overall, 0.01)) ** 2
+        days = (time.time() - tries[-1]["ts"]) / 86400
+        weights.append(max(slowness * (1 + min(days, 14) / 7), 0.05))
+    return weights
+
+
+def mosaic_page():
+    st.header("Mosaic builder")
+    st.write("Turn a picture into a wall of cube faces.")
+    upload = st.file_uploader("Picture", type=["png", "jpg", "jpeg", "webp"])
+    wide = st.slider("Width in cubes", 5, 40, 15)
+    dither = st.toggle("Smooth shading (dithering)", value=True)
+    if not upload:
+        return
+    try:
+        picture_in = ImageOps.exif_transpose(Image.open(upload)).convert("RGBA")
+        flat = Image.new("RGB", picture_in.size, "white")
+        flat.paste(picture_in, mask=picture_in.getchannel("A"))
+    except (OSError, ValueError, Image.DecompressionBombError):
+        st.error("Couldn't read that picture.")
+        return
+    tall = max(1, min(60, round(wide * flat.height / flat.width)))
+    palette = Image.new("P", (1, 1))
+    rgb = [int(c[i:i + 2], 16) for c in COLORS.values() for i in (1, 3, 5)]
+    palette.putpalette(rgb + rgb[:3] * (256 - len(COLORS)))
+    small = flat.resize((wide * 3, tall * 3), Image.Resampling.LANCZOS).quantize(
+        palette=palette, dither=Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE
+    ).convert("RGB")
+
+    def draw(image, cell):
+        out = image.resize((image.width * cell, image.height * cell), Image.Resampling.NEAREST)
+        pen = ImageDraw.Draw(out)
+        for i in range(image.width + 1):
+            pen.line([(i * cell, 0), (i * cell, out.height)], fill="#222", width=3 if i % 3 == 0 else 1)
+        for i in range(image.height + 1):
+            pen.line([(0, i * cell), (out.width, i * cell)], fill="#222", width=3 if i % 3 == 0 else 1)
+        return out
+
+    result = draw(small, 10)
+    st.image(result)
+    st.write(f"**{wide} × {tall} cubes, {wide * tall} in total**")
+    buffer = io.BytesIO()
+    result.save(buffer, "PNG")
+    st.download_button("Download plan (PNG)", buffer.getvalue(), "mosaic.png", "image/png")
+    st.subheader("Build it cube by cube")
+    left, right = st.columns(2)
+    row = left.number_input("Row (from the top)", 1, tall, 1)
+    column = right.number_input("Column (from the left)", 1, wide, 1)
+    box = ((column - 1) * 3, (row - 1) * 3, column * 3, row * 3)
+    st.image(draw(small.crop(box), 50))
+
+
 def trainer_page():
     st.header("Trainers")
     step = st.radio("Step", ["Cross", "F2L", "OLL", "PLL"], horizontal=True)
@@ -1068,7 +1243,10 @@ def trainer_page():
         chosen = st.multiselect("Cases to practise (empty means all)", pool,
                                 format_func=lambda c: case_label(step, c), key=f"pick_{step}")
         pool = chosen or pool
-        if st.toggle("Focus on my 5 slowest", key=f"slow_{step}"):
+        order = st.radio("Which cases come up", ["Smart", "Random", "My 5 slowest"],
+                         horizontal=True, key=f"order_{step}",
+                         help="Smart favours new, slow and long-unseen cases.")
+        if order == "My 5 slowest":
             means = {}
             for t in log:
                 if t["case"] in pool:
@@ -1083,7 +1261,9 @@ def trainer_page():
     if key not in ss or (cases and ss[key][0] not in pool):
         if cases:
             last = ss.get(f"last_{step}")
-            case = random.choice([c for c in pool if c != last] or pool)
+            choices = [c for c in pool if c != last] or pool
+            weights = case_weights(choices, log) if order == "Smart" else None
+            case = random.choices(choices, weights)[0]
             auf = random.choice(["", " U", " U'", " U2"])
             ss[key] = (case, inverse(cases[case]) + auf)
         else:
@@ -1168,14 +1348,24 @@ elif page == "Timer":
         ss.n += 1
     scr = ss.scr
     show_scramble(event, scr)
+    steps = []
+    if event in ("3x3", "3x3 OH") and st.toggle("Step splits (tap after Cross, F2L, OLL, PLL)"):
+        steps = STEPS
+    ghost = pick_ghost(event)
     speed_timer("solo", ss.n, inspection,
-                lambda r: record(r, event, scr, "solo", session))
+                lambda r: record(r, event, scr, "solo", session, ghost), steps, ghost)
+    if "ghost_msg" in ss:
+        won, message = ss.pop("ghost_msg")
+        (st.success if won else st.info)(message)
     if st.button("Skip scramble"):
         ss.pop("scr")
         st.rerun()
     if mine():
         last = mine()[-1]
         st.write(f"Last solve: **{fmt(value(last))}** ({last['penalty']})")
+        if last.get("splits"):
+            for col, step, split in zip(st.columns(4), STEPS, last["splits"]):
+                col.metric(step, f"{split:.2f}")
         a, b, c, d = st.columns(4)
         a.button("OK", on_click=set_penalty, args=(last, "OK"))
         b.button("+2", on_click=set_penalty, args=(last, "+2"))
@@ -1245,6 +1435,9 @@ elif page == "Daily challenge":
 
 elif page == "Trainers":
     trainer_page()
+
+elif page == "Mosaic":
+    mosaic_page()
 
 elif page == "Add events":
     st.header("Add your own event")
@@ -1330,6 +1523,18 @@ elif page == "Stats":
             "ao12": [clean(average(times[:i], 12)) for i in range(1, len(times) + 1)],
         }, index=range(1, len(times) + 1))
         st.line_chart(chart.astype(float))
+        finite = [t for t in times if not math.isinf(t)]
+        if len(finite) >= 5:
+            st.subheader("How your times are spread")
+            width = next((w for w in (0.5, 1, 2, 5, 10, 30, 60) if (max(finite) - min(finite)) / w <= 20), 300)
+            bins = pd.Series([math.floor(t / width) * width for t in finite]).value_counts().sort_index()
+            st.bar_chart(pd.DataFrame({"solves": bins.values}, index=bins.index), x_label="seconds")
+        count, averages = split_averages()
+        if count:
+            st.subheader(f"Step splits ({count} solves)")
+            st.dataframe(pd.DataFrame({"step": STEPS, "average": [round(a, 2) for a in averages],
+                                       "share": [f"{a / sum(averages):.0%}" for a in averages]}),
+                         hide_index=True)
         st.write(f"Best ao5: **{fmt(best_average(times, 5))}** · "
                  f"Best ao12: **{fmt(best_average(times, 12))}**")
         table = pd.DataFrame([{"#": i, "time": fmt(value(s)), "penalty": s["penalty"],
@@ -1339,6 +1544,11 @@ elif page == "Stats":
         st.download_button("Download CSV", table.to_csv(index=False), "solves.csv")
 
 else:
+    st.header("Weekly quests")
+    st.caption("New week every Monday. Finished quests add bonus XP.")
+    for done, (quest, goal, bonus) in zip(this_week(), QUESTS):
+        st.progress(min(done / goal, 1.0),
+                    text=f"{'✅ ' if done >= goal else ''}{quest}: {min(done, goal)}/{goal} · +{bonus} XP")
     st.header("Trophies")
     for i, (label, got) in enumerate(achievements()):
         if i % 3 == 0:
