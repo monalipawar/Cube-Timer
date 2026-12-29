@@ -1,23 +1,21 @@
 """CubeArena: speedcubing timer, games and AI coach. Run: streamlit run app.py"""
 import datetime as dt
+import hashlib
 import heapq
 import json
 import math
 import os
 import random
+import secrets
 import threading
 import time
+import urllib.request
 from collections import deque
 from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-
-try:
-    import kociemba          # optional: two-phase 3x3 solver
-except ImportError:
-    kociemba = None
 
 st.set_page_config(page_title="CubeArena", page_icon="🧊", layout="wide")
 
@@ -327,106 +325,6 @@ def f2l_algs():
     return {str(i): alg for i, alg in enumerate(cases, 1)}
 
 
-# ---------- random-state scrambles (2x2 and 3x3) ----------
-_CORNERS = [(8, 9, 20), (6, 18, 38), (0, 36, 47), (2, 45, 11),
-            (29, 26, 15), (27, 44, 24), (33, 53, 42), (35, 17, 51)]
-_EDGES = [(5, 10), (7, 19), (3, 37), (1, 46), (32, 16), (28, 25),
-          (30, 43), (34, 52), (23, 12), (21, 41), (50, 39), (48, 14)]
-
-
-def _parity(perm):
-    return sum(a > b for i, a in enumerate(perm) for b in perm[i + 1:]) % 2
-
-
-def random_state(rng):
-    """A uniformly random legal 3x3, as a 54-letter facelet string."""
-    cp, ep = rng.sample(range(8), 8), rng.sample(range(12), 12)
-    if _parity(cp) != _parity(ep):
-        ep[0], ep[1] = ep[1], ep[0]
-    co = [rng.randrange(3) for _ in range(7)]
-    eo = [rng.randrange(2) for _ in range(11)]
-    co.append(-sum(co) % 3)
-    eo.append(-sum(eo) % 2)
-    state = list(apply(3, ""))
-    for slots, perm, twists in ((_CORNERS, cp, co), (_EDGES, ep, eo)):
-        for slot, piece, twist in zip(slots, perm, twists):
-            for k in range(len(slot)):
-                state[slot[(k + twist) % len(slot)]] = FACES[slots[piece][k] // 9]
-    return "".join(state)
-
-
-_TWO_MOVES = [f + s for f in "RUF" for s in ("", "'", "2")]
-
-
-def _search(start, depth):
-    """Breadth-first search: state -> shortest move list from `start`."""
-    perms = [(m, move_perm(2, m)) for m in _TWO_MOVES]
-    seen, frontier = {start: ()}, [start]
-    for _ in range(depth):
-        following = []
-        for s in frontier:
-            for m, p in perms:
-                new = [""] * 24
-                for i, j in enumerate(p):
-                    new[j] = s[i]
-                t = "".join(new)
-                if t not in seen:
-                    seen[t] = seen[s] + (m,)
-                    following.append(t)
-        frontier = following
-    return seen
-
-
-@lru_cache(None)
-def _from_solved():
-    return _search("".join(apply(2, "")), 6)
-
-
-def random_2x2(rng):
-    """Uniform random 2x2 state (at least 4 moves from solved), optimal length."""
-    solved = _from_solved()
-    while True:
-        # Permute and twist 7 corners; the down-back-left one stays put.
-        fixed = next(i for i, c in enumerate(_CORNERS) if set(c) == {33, 53, 42})
-        free = [i for i in range(8) if i != fixed]
-        perm = rng.sample(free, 7)
-        twist = [rng.randrange(3) for _ in range(6)]
-        twist.append(-sum(twist) % 3)
-        state = [f for f in FACES for _ in range(9)]
-        for slot, piece, t in zip(free, perm, twist):
-            for k in range(3):
-                state[_CORNERS[slot][(k + t) % 3]] = FACES[_CORNERS[piece][k] // 9]
-        target = "".join(state[f * 9 + k] for f in range(6) for k in (0, 2, 6, 8))
-        # Meet in the middle: search out from the target until it hits the table.
-        best = None
-        for mid, path in _search(target, 5).items():
-            if mid in solved:
-                moves = list(path) + inverse(" ".join(solved[mid])).split()
-                if best is None or len(moves) < len(best):
-                    best = moves
-        if len(best) >= 4:
-            return inverse(" ".join(best))
-
-
-def is_random_state(event):
-    return event == "2x2" or (event == "3x3" and kociemba is not None)
-
-
-def official_scramble(event, rng=random):
-    """Random-state where supported, otherwise random-move."""
-    if event == "2x2":
-        return random_2x2(rng)
-    if event == "3x3" and kociemba:
-        while True:
-            state = random_state(rng)
-            if state == "".join(apply(3, "")):
-                continue
-            solution = kociemba.solve(state)
-            if len(solution.split()) > 1:
-                return inverse(solution)
-    return scramble(event, rng)
-
-
 # ---------- timer component ----------
 _timer = st.components.v2.component(
     "speed_timer",
@@ -573,8 +471,333 @@ def change(edit):
     db.update(mine_now)
 
 
+def save_event(name, spec):
+    """Add a custom event, or remove it when spec is None. Past solves are kept."""
+    with shared()["lock"]:
+        data = load_all()
+        events = data.setdefault("events", {})
+        if spec is None:
+            events.pop(name, None)
+        else:
+            events[name] = spec
+        tmp = DATA.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(DATA)
+
+
 def clean_name(text):
     return "".join(c for c in text if c.isalnum() or c in " -_").strip()[:20]
+
+
+# ---------- csTimer scramble engine (GPL-3.0, github.com/cs0x7f/cstimer) ----------
+ENGINE_FILE = Path(__file__).with_name("cstimer_module.js")
+ENGINE_URL = "https://cdn.jsdelivr.net/npm/cstimer_module@0.1.5/cstimer_module.js"
+ENGINE_SHA256 = "07036d5af7ed4f418cde498f3e3157d21686c8ad7603c441341d58f9db543daa"
+
+
+@st.cache_resource(show_spinner="Loading csTimer scrambles...")
+def load_engine():
+    from py_mini_racer import MiniRacer
+    if ENGINE_FILE.exists():
+        code = ENGINE_FILE.read_bytes()
+    else:                              # downloaded once, on first run
+        with urllib.request.urlopen(ENGINE_URL, timeout=20) as reply:
+            code = reply.read()
+    if hashlib.sha256(code.replace(b"\r\n", b"\n")).hexdigest() != ENGINE_SHA256:
+        raise ValueError("cstimer_module.js is not the expected version")
+    ENGINE_FILE.write_bytes(code)
+    js = MiniRacer()
+    # The library expects to run inside a web worker.
+    js.eval("var self=globalThis; function WorkerGlobalScope(){};"
+            "Object.defineProperty(WorkerGlobalScope, Symbol.hasInstance, {value: () => true});"
+            "self.postMessage=()=>{}; var module={exports:{}}; var exports=module.exports;")
+    js.eval(code.decode())
+    js.eval(f"var cs=module.exports; cs.setSeed('{secrets.token_hex(16)}')")
+    return js, threading.Lock()
+
+
+def engine_call(expression, seed=None):
+    """Run a csTimer function; None if the engine is unavailable or the call fails."""
+    try:
+        js, lock = load_engine()
+        with lock:
+            if seed:
+                js.eval(f"cs.setSeed({json.dumps(seed)})")
+            try:
+                return js.eval(expression, timeout_sec=60)
+            finally:
+                if seed:
+                    js.eval(f"cs.setSeed('{secrets.token_hex(16)}')")
+    except Exception as error:
+        print("csTimer engine:", error)
+        return None
+
+
+# Scramble types and default lengths from csTimer's menu: group -> (event, type, length)
+BUILT_IN = {
+    'WCA': [
+        ('3x3', '333', 0), ('2x2', '222so', 0), ('4x4', '444wca', 40), ('5x5', '555wca', 60),
+        ('6x6', '666wca', 80), ('7x7', '777wca', 100), ('3x3 BLD', '333ni', 0),
+        ('3x3 FMC', '333fm', 0), ('3x3 OH', '333oh', 0), ('Clock', 'clkwca', 0),
+        ('Megaminx', 'mgmp', 70), ('Pyraminx', 'pyrso', 10), ('Skewb', 'skbso', 0),
+        ('FTO', 'ftoso', 0), ('Square-1', 'sqrs', 0), ('4x4 BLD', '444bld', 40),
+        ('5x5 BLD', '555bld', 60), ('3x3 MBLD', 'r3ni', 5),
+    ],
+    '3x3x3': [
+        ('3x3x3 · random state (WCA)', '333', 0), ('3x3x3 · random move', '333o', 25),
+        ('3x3x3 · edges only', 'edges', 0), ('3x3x3 · corners only', 'corners', 0),
+        ('3x3x3 · 3x3 ft', '333ft', 0), ('3x3x3 · Custom', '333custom', 0),
+    ],
+    '3x3x3 CFOP': [
+        ('3x3x3 CFOP · PLL', 'pll', 0), ('3x3x3 CFOP · OLL', 'oll', 0),
+        ('3x3x3 CFOP · last slot + last layer', 'lsll2', 0), ('3x3x3 CFOP · last layer', 'll', 0),
+        ('3x3x3 CFOP · ZBLL', 'zbll', 0), ('3x3x3 CFOP · COLL', 'coll', 0),
+        ('3x3x3 CFOP · CLL', 'cll', 0), ('3x3x3 CFOP · ELL', 'ell', 0),
+        ('3x3x3 CFOP · 2GLL', '2gll', 0), ('3x3x3 CFOP · ZZLL', 'zzll', 0),
+        ('3x3x3 CFOP · ZBLS', 'zbls', 0), ('3x3x3 CFOP · EOLS', 'eols', 0),
+        ('3x3x3 CFOP · WVLS', 'wvls', 0), ('3x3x3 CFOP · VLS', 'vls', 0),
+        ('3x3x3 CFOP · cross solved', 'f2l', 0), ('3x3x3 CFOP · EOLine', 'eoline', 0),
+        ('3x3x3 CFOP · EO Cross', 'eocross', 0), ('3x3x3 CFOP · easy cross', 'easyc', 3),
+        ('3x3x3 CFOP · easy xcross', 'easyxc', 4),
+    ],
+    '3x3x3 Roux': [
+        ('3x3x3 Roux · 2nd Block', 'sbrx', 0), ('3x3x3 Roux · CMLL', 'cmll', 0),
+        ('3x3x3 Roux · LSE', 'lse', 0), ('3x3x3 Roux · LSE &lt;M, U&gt;', 'lsemu', 0),
+    ],
+    '3x3x3 Mehta': [
+        ('3x3x3 Mehta · 3QB', 'mt3qb', 0), ('3x3x3 Mehta · EOLE', 'mteole', 0),
+        ('3x3x3 Mehta · TDR', 'mttdr', 0), ('3x3x3 Mehta · 6CP', 'mt6cp', 0),
+        ('3x3x3 Mehta · CDRLL', 'mtcdrll', 0), ('3x3x3 Mehta · L5EP', 'mtl5ep', 0),
+        ('3x3x3 Mehta · TTLL', 'ttll', 0),
+    ],
+    '2x2x2': [
+        ('2x2x2 · random state (WCA)', '222so', 0), ('2x2x2 · optimal', '222o', 0),
+        ('2x2x2 · 3-gen', '2223', 25), ('2x2x2 · EG', '222eg', 0), ('2x2x2 · CLL', '222eg0', 0),
+        ('2x2x2 · EG1', '222eg1', 0), ('2x2x2 · EG2', '222eg2', 0), ('2x2x2 · TCLL+', '222tcp', 0),
+        ('2x2x2 · TCLL-', '222tcn', 0), ('2x2x2 · TCLL', '222tc', 0), ('2x2x2 · LS', '222lsall', 0),
+        ('2x2x2 · No Bar', '222nb', 0),
+    ],
+    '4x4x4': [
+        ('4x4x4 · WCA', '444wca', 40), ('4x4x4 · random move', '444m', 40),
+        ('4x4x4 · SiGN', '444', 40), ('4x4x4 · YJ', '444yj', 40),
+        ('4x4x4 · 4x4x4 edges', '4edge', 0), ('4x4x4 · R,r,U,u', 'RrUu', 40),
+        ('4x4x4 · Last layer', '444ll', 0), ('4x4x4 · ELL', '444ell', 0),
+        ('4x4x4 · Edge only', '444edo', 0), ('4x4x4 · Center only', '444cto', 0),
+    ],
+    '4x4x4 Yau/Hoya': [
+        ('4x4x4 Yau/Hoya · UD center solved', '444ctud', 0),
+        ('4x4x4 Yau/Hoya · UD+3E solved', '444ud3c', 0),
+        ('4x4x4 Yau/Hoya · Last 8 dedges', '444l8e', 0),
+        ('4x4x4 Yau/Hoya · RL center solved', '444ctrl', 0),
+        ('4x4x4 Yau/Hoya · RLDX center solved', '444rlda', 0),
+        ('4x4x4 Yau/Hoya · RLDX cross solved', '444rlca', 0),
+    ],
+    '5x5x5': [
+        ('5x5x5 · WCA', '555wca', 60), ('5x5x5 · SiGN', '555', 60),
+        ('5x5x5 · 5x5x5 edges', '5edge', 8),
+    ],
+    '6x6x6': [
+        ('6x6x6 · WCA', '666wca', 80), ('6x6x6 · SiGN', '666si', 80),
+        ('6x6x6 · prefix', '666p', 80), ('6x6x6 · suffix', '666s', 80),
+        ('6x6x6 · 6x6x6 edges', '6edge', 8),
+    ],
+    '7x7x7': [
+        ('7x7x7 · WCA', '777wca', 100), ('7x7x7 · SiGN', '777si', 100),
+        ('7x7x7 · prefix', '777p', 100), ('7x7x7 · suffix', '777s', 100),
+        ('7x7x7 · 7x7x7 edges', '7edge', 8),
+    ],
+    'Clock': [
+        ('Clock · WCA', 'clkwca', 0), ('Clock · wca (old)', 'clkwcab', 0),
+        ('Clock · WCA w/o y2', 'clknf', 0), ('Clock · jaap', 'clk', 0),
+        ('Clock · optimal', 'clko', 0), ('Clock · concise', 'clkc', 0),
+        ('Clock · efficient pin order', 'clke', 0),
+    ],
+    'Megaminx': [
+        ('Megaminx · WCA', 'mgmp', 70), ('Megaminx · Carrot', 'mgmc', 70),
+        ('Megaminx · old style', 'mgmo', 70), ('Megaminx · 2-generator R,U', 'minx2g', 30),
+        ('Megaminx · last slot + last layer', 'mlsll', 0), ('Megaminx · random state', 'mgmso', 0),
+        ('Megaminx · PLL', 'mgmpll', 0), ('Megaminx · Last Layer', 'mgmll', 0),
+    ],
+    'Pyraminx': [
+        ('Pyraminx · random state (WCA)', 'pyrso', 10), ('Pyraminx · optimal', 'pyro', 0),
+        ('Pyraminx · random move', 'pyrm', 25), ('Pyraminx · L4E', 'pyrl4e', 0),
+        ('Pyraminx · 4 tips', 'pyr4c', 0), ('Pyraminx · No bar', 'pyrnb', 0),
+    ],
+    'Skewb': [
+        ('Skewb · random state (WCA)', 'skbso', 0), ('Skewb · optimal', 'skbo', 0),
+        ('Skewb · random move', 'skb', 25), ('Skewb · No bar', 'skbnb', 0),
+    ],
+    'Square-1': [
+        ('Square-1 · random state (WCA)', 'sqrs', 0), ('Square-1 · CSP', 'sqrcsp', 0),
+        ('Square-1 · PLL', 'sq1pll', 0), ('Square-1 · face turn metric', 'sq1h', 40),
+        ('Square-1 · twist metric', 'sq1t', 20),
+    ],
+    'FTO (Face-Turning Octahedron)': [
+        ('FTO (Face-Turning Octahedron) · random state', 'ftoso', 0),
+        ('FTO (Face-Turning Octahedron) · random move', 'fto', 30),
+        ('FTO (Face-Turning Octahedron) · L3T', 'ftol3t', 0),
+        ('FTO (Face-Turning Octahedron) · L3T+LBT', 'ftol4t', 0),
+        ('FTO (Face-Turning Octahedron) · TCP', 'ftotcp', 0),
+        ('FTO (Face-Turning Octahedron) · edges only', 'ftoedge', 0),
+        ('FTO (Face-Turning Octahedron) · centers only', 'ftocent', 0),
+        ('FTO (Face-Turning Octahedron) · corners only', 'ftocorn', 0),
+        ('FTO (Face-Turning Octahedron) · Diamond random state', 'dmdso', 0),
+    ],
+    '15 puzzle': [
+        ('15 puzzle · random state URLD', '15prp', 0),
+        ('15 puzzle · random state ^<>v', '15prap', 0),
+        ('15 puzzle · random state Blank', '15prmp', 0),
+        ('15 puzzle · random move URLD', '15p', 80), ('15 puzzle · random move ^<>v', '15pat', 80),
+        ('15 puzzle · random move Blank', '15pm', 80),
+    ],
+    '8 puzzle': [
+        ('8 puzzle · random state URLD', '8prp', 0), ('8 puzzle · random state ^<>v', '8prap', 0),
+        ('8 puzzle · random state Blank', '8prmp', 0),
+    ],
+    'LxMxN': [
+        ('LxMxN · 1x3x3 (Floppy Cube)', '133', 0), ('LxMxN · 2x2x3 (Tower Cube)', '223', 0),
+        ('LxMxN · 2x3x3 (Domino)', '233', 25), ('LxMxN · 3x3x4', '334', 40),
+        ('LxMxN · 3x3x5', '335', 25), ('LxMxN · 3x3x6', '336', 40), ('LxMxN · 3x3x7', '337', 40),
+        ('LxMxN · 8x8x8', '888', 120), ('LxMxN · 9x9x9', '999', 120),
+        ('LxMxN · 10x10x10', '101010', 120), ('LxMxN · 11x11x11', '111111', 120),
+        ('LxMxN · NxNxN', 'cubennn', 12), ('LxMxN · Mirror Blocks', 'mrbl', 0),
+    ],
+    'Gear Cube': [
+        ('Gear Cube · random state', 'gearso', 0), ('Gear Cube · optimal', 'gearo', 0),
+        ('Gear Cube · random move', 'gear', 10),
+    ],
+    'Kilominx': [
+        ('Kilominx · random state', 'klmso', 0), ('Kilominx · Pochmann', 'klmp', 30),
+    ],
+    'Gigaminx': [
+        ('Gigaminx · Pochmann', 'giga', 300),
+    ],
+    'Crazy Puzzle': [
+        ('Crazy Puzzle · Crazy 3x3x3', 'crz3a', 30),
+    ],
+    'Cmetrick': [
+        ('Cmetrick · Cmetrick', 'cm3', 25), ('Cmetrick · Cmetrick Mini', 'cm2', 25),
+    ],
+    'Helicopter Cube': [
+        ('Helicopter Cube · Heli copter', 'heli', 40),
+        ('Helicopter Cube · Curvy copter', 'helicv', 40),
+        ('Helicopter Cube · 2x2 Heli random move', 'heli2x2', 70),
+        ('Helicopter Cube · 2x2 Heli by group', 'heli2x2g', 5),
+    ],
+    'Redi Cube': [
+        ('Redi Cube · random state', 'rediso', 0), ('Redi Cube · MoYu', 'redim', 8),
+        ('Redi Cube · random move', 'redi', 20),
+    ],
+    'Dino Cube': [
+        ('Dino Cube · random state', 'dinoso', 0), ('Dino Cube · optimal', 'dinoo', 0),
+    ],
+    'Ivy cube': [
+        ('Ivy cube · random state', 'ivyso', 0), ('Ivy cube · optimal', 'ivyo', 0),
+        ('Ivy cube · random move', 'ivy', 10),
+    ],
+    'Master Pyraminx': [
+        ('Master Pyraminx · random state', 'mpyrso', 0),
+        ('Master Pyraminx · random move', 'mpyr', 42),
+    ],
+    'Pyraminx Crystal': [
+        ('Pyraminx Crystal · Pochmann', 'prcp', 70), ('Pyraminx Crystal · old style', 'prco', 70),
+    ],
+    'Siamese Cube': [
+        ('Siamese Cube · 1x1x3 block', 'sia113', 25), ('Siamese Cube · 1x2x3 block', 'sia123', 25),
+        ('Siamese Cube · 2x2x2 block', 'sia222', 25),
+    ],
+    'Square': [
+        ('Square · Square-2', 'sq2', 20), ('Square · Super Square-1', 'ssq1t', 20),
+    ],
+    'Super Floppy': [
+        ('Super Floppy ·  ', 'sfl', 25),
+    ],
+    'UFO': [
+        ('UFO · Jaap style', 'ufo', 25),
+    ],
+    'Icosahedron': [
+        ('Icosahedron · Icosamate random move', 'ctico', 60),
+    ],
+    '3x3x3 subsets': [
+        ('3x3x3 subsets · 2-generator R,U', '2gen', 0),
+        ('3x3x3 subsets · 2-generator L,U', '2genl', 0),
+        ('3x3x3 subsets · Roux-generator M,U', 'roux', 0),
+        ('3x3x3 subsets · 3-generator F,R,U', '3gen_F', 0),
+        ('3x3x3 subsets · 3-generator R,U,L', '3gen_L', 0),
+        ('3x3x3 subsets · 3-generator R,r,U', 'RrU', 0),
+        ('3x3x3 subsets · Domino Subgroup', '333drud', 0),
+        ('3x3x3 subsets · half turns only', 'half', 0),
+        ('3x3x3 subsets · last slot + last layer (old)', 'lsll', 15),
+    ],
+    'Bandaged Cube': [
+        ('Bandaged Cube · Bicube', 'bic', 30), ('Bandaged Cube · Square-1 /,(1,0)', 'bsq', 25),
+    ],
+    'Relays': [
+        ('Relays · lots of 3x3x3s', 'r3', 5), ('Relays · 234 relay', 'r234', 0),
+        ('Relays · 2345 relay', 'r2345', 0), ('Relays · 23456 relay', 'r23456', 0),
+        ('Relays · 234567 relay', 'r234567', 0), ('Relays · 234 relay (WCA)', 'r234w', 0),
+        ('Relays · 2345 relay (WCA)', 'r2345w', 0), ('Relays · 23456 relay (WCA)', 'r23456w', 0),
+        ('Relays · 234567 relay (WCA)', 'r234567w', 0), ('Relays · Mini Guildford', 'rmngf', 0),
+    ],
+    '1x1x1': [
+        ('1x1x1 · x y z', '111', 25),
+    ],
+    '-1x-1x-1': [
+        ('-1x-1x-1 ·  ', '-1', 25),
+    ],
+    '1x1x2': [
+        ('1x1x2 ·  ', '112', 25),
+    ],
+    'LOL': [
+        ('LOL ·  ', 'lol', 25),
+    ],
+    'Derrick Eide': [
+        ('Derrick Eide ·  ', 'eide', 25),
+    ],
+}
+EVENT_INFO = {key: (kind, length) for group in BUILT_IN.values() for key, kind, length in group}
+
+
+def custom_events():
+    return load_all().get("events", {})
+
+
+def scramble_spec(event):
+    """-> (csTimer type, length, own move list)."""
+    if event in EVENT_INFO:
+        return (*EVENT_INFO[event], "")
+    own = custom_events().get(event, {})
+    return own.get("type"), own.get("length", 0), own.get("moves", "")
+
+
+def new_scramble(event, seed=None):
+    kind, length, moves = scramble_spec(event)
+    if moves:
+        choices, out = moves.split(), []
+        for _ in range(length):
+            out.append(random.choice([m for m in choices if not out or m != out[-1]] or choices))
+        return " ".join(out)
+    if not kind:
+        return ""
+    result = engine_call(f"String(cs.getScramble({json.dumps(kind)}, {int(length)}))", seed)
+    if result:
+        return result.strip()
+    if event in EVENTS:                # offline fallback for the normal cubes
+        return scramble(event, random.Random(seed) if seed else random)
+    return ""
+
+
+def picture(event, scr):
+    """SVG of the scrambled puzzle, or None."""
+    kind = scramble_spec(event)[0]
+    if kind and scr:
+        svg = engine_call(f"String(cs.getImage({json.dumps(scr)}, {json.dumps(kind)}) || '')")
+        if svg and svg.lstrip().startswith("<svg"):
+            return svg
+    if event in EVENTS:
+        n = EVENTS[event][0]
+        return net_svg(n, apply(n, scr))
+    return None
 
 
 ss = st.session_state
@@ -651,8 +874,13 @@ with st.sidebar:
         ss.clear()
         st.rerun()
     page = st.radio("Mode", ["Timer", "Race", "Bot battle", "Daily challenge", "Trainers",
-                             "Coach", "Stats", "Trophies & data"])
-    event = st.selectbox("Event", list(EVENTS), index=1)
+                             "Coach", "Stats", "Add events", "Trophies & data"])
+    own = custom_events()
+    groups = list(BUILT_IN) + (["My events"] if own else [])
+    group = st.selectbox("Category", groups)
+    names = list(own) if group == "My events" else [key for key, _, _ in BUILT_IN[group]]
+    event = st.selectbox("Event", names, index=names.index("3x3") if "3x3" in names else 0,
+                         key=f"event_{group}")
     session = st.number_input("Session", 1, 15, 1)
     inspection = st.toggle("15s inspection", value=False)
     xp = sum(map(xp_for, db["solves"]))
@@ -688,11 +916,21 @@ def stat_row():
 
 
 def show_scramble(ev, scr):
-    n = EVENTS[ev][0]
-    st.markdown(f"### `{scr}`")
-    st.caption("Random-state scramble" if is_random_state(ev) else "Random-move scramble")
-    with st.expander("Scramble preview (white top, green front)", expanded=True):
-        st.image(net_svg(n, apply(n, scr)))
+    if not scr:
+        if scramble_spec(ev)[0]:
+            st.warning("Couldn't create a scramble. Check your internet for the first run, "
+                       "and that mini-racer is installed.")
+        else:
+            st.caption("This event has no scramble.")
+        return
+    if "\n" in scr or len(scr) > 160:
+        st.code(scr, language=None, wrap_lines=True)
+    else:
+        st.markdown(f"### `{scr}`")
+    image = picture(ev, scr)
+    if image:
+        with st.expander("Scramble preview", expanded=True):
+            st.image(image)
 
 
 def set_penalty(solve, p):
@@ -735,7 +973,7 @@ def next_round(room):
             if t == fastest and p in room["wins"]:
                 room["wins"][p] += 1
     room["last"] = dict(room["times"])
-    room.update(times={}, round=room["round"] + 1, scr=official_scramble(room["event"]))
+    room.update(times={}, round=room["round"] + 1, scr=new_scramble(room["event"]))
 
 
 @st.fragment(run_every=2)
@@ -771,7 +1009,7 @@ def race_page():
         st.caption(f"A new room uses the event in the sidebar ({event}).")
         if st.button("Create or join", type="primary") and code:
             with shared()["lock"]:
-                room = rooms.setdefault(code, {"event": event, "scr": official_scramble(event),
+                room = rooms.setdefault(code, {"event": event, "scr": new_scramble(event),
                                                "round": 1, "times": {}, "last": {}, "wins": {}})
                 room["wins"].setdefault(player, 0)
             ss.room = code
@@ -849,7 +1087,7 @@ def trainer_page():
             auf = random.choice(["", " U", " U'", " U2"])
             ss[key] = (case, inverse(cases[case]) + auf)
         else:
-            ss[key] = ("cross", official_scramble("3x3"))
+            ss[key] = ("cross", new_scramble("3x3"))
         ss.n += 1
     case, setup = ss[key]
 
@@ -926,7 +1164,7 @@ if page == "Race":
 
 elif page == "Timer":
     if ss.get("scr_event") != event or "scr" not in ss:
-        ss.scr, ss.scr_event = official_scramble(event), event
+        ss.scr, ss.scr_event = new_scramble(event), event
         ss.n += 1
     scr = ss.scr
     show_scramble(event, scr)
@@ -959,7 +1197,7 @@ elif page == "Bot battle":
     name = st.selectbox("Opponent", list(BOTS), format_func=lambda k: f"{k} (~{BOTS[k][0]}s on 3x3)")
     match = ss.get("match")
     if not match or match["bot"] != name:
-        match = ss.match = {"bot": name, "you": 0, "them": 0, "log": [], "scr": official_scramble("3x3")}
+        match = ss.match = {"bot": name, "you": 0, "them": 0, "log": [], "scr": new_scramble("3x3")}
 
     def battle(r):
         base, rating = BOTS[name]
@@ -969,7 +1207,7 @@ elif page == "Bot battle":
         match["you" if won else "them"] += 1
         match["log"].append(f"{'✅' if won else '❌'} You {fmt(you)} vs {name} {fmt(bot)}")
         record(r, "3x3", match["scr"], "battle", session)
-        match["scr"] = official_scramble("3x3")
+        match["scr"] = new_scramble("3x3")
         if 3 in (match["you"], match["them"]):
             victory = match["you"] == 3
             expected = 1 / (1 + 10 ** ((rating - db["elo"]) / 400))
@@ -995,8 +1233,9 @@ elif page == "Bot battle":
 elif page == "Daily challenge":
     today = dt.date.today().isoformat()
     st.header(f"Daily 3x3 · {today}")
-    scr = official_scramble("3x3", random.Random(today))
-    done = [s for s in db["solves"] if s["mode"] == "daily" and s["scramble"] == scr]
+    scr = new_scramble("3x3", seed=f"daily-{today}")
+    done = [s for s in db["solves"] if s["mode"] == "daily"
+            and dt.date.fromtimestamp(s["ts"]).isoformat() == today]
     if done:
         st.success(f"Done for today: {fmt(value(done[0]))}. Come back tomorrow!")
     else:
@@ -1006,6 +1245,36 @@ elif page == "Daily challenge":
 
 elif page == "Trainers":
     trainer_page()
+
+elif page == "Add events":
+    st.header("Add your own event")
+    name = " ".join(st.text_input("Event name", max_chars=30).split())
+    source = st.radio("Scrambles", ["Copy a built-in event", "My own moves", "No scramble"])
+    spec = {}
+    if source == "Copy a built-in event":
+        base = st.selectbox("Built-in event", list(EVENT_INFO), index=list(EVENT_INFO).index("3x3"))
+        spec = {"type": EVENT_INFO[base][0], "length": EVENT_INFO[base][1]}
+    elif source == "My own moves":
+        moves = st.text_input("Moves to choose from, separated by spaces", "R R' R2 U U' U2")
+        length = st.number_input("Scramble length", 1, 200, 20)
+        spec = {"moves": " ".join(moves.split()), "length": int(length)}
+    if st.button("Add event", type="primary"):
+        if not name:
+            st.warning("Give the event a name.")
+        elif name in EVENT_INFO or name in custom_events():
+            st.warning("An event with that name already exists.")
+        elif source == "My own moves" and not spec["moves"]:
+            st.warning("Enter at least one move.")
+        else:
+            save_event(name, spec)
+            st.rerun()
+    st.subheader("My events")
+    if not custom_events():
+        st.caption("None yet. New events appear under the My events category in the sidebar.")
+    for existing in custom_events():
+        left, right = st.columns([4, 1])
+        left.write(existing)
+        right.button("Remove", key=f"del_{existing}", on_click=save_event, args=(existing, None))
 
 elif page == "Coach":
     st.header("Solve coach")
