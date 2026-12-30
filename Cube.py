@@ -925,9 +925,11 @@ def record(result, event, scr, mode, session, ghost=None):
         ss.ghost_msg = (gap > 0, "The ghost wins this one." if math.isinf(gap) else
                         f"You beat the ghost by {gap:.2f}s!" if gap > 0 else
                         f"The ghost won by {-gap:.2f}s.")
-    previous = [value(s) for s in db["solves"] if s["event"] == event]
+    previous = [value(s) for s in db["solves"] if s["event"] == event and timed(s)]
     old_ao5 = best_average(previous, 5)
     change(lambda d: d["solves"].append(solve))
+    if mode == "manual":
+        return
     earned = []
     if previous and value(solve) < min(previous):
         ss.party = f"New {event} personal best: {fmt(value(solve))}"
@@ -954,7 +956,14 @@ def record(result, event, scr, mode, session, ghost=None):
 
 
 # ---------- game layer ----------
+def timed(s):
+    """True for solves done on this app's timer (not typed in or imported)."""
+    return s["mode"] not in ("manual", "import")
+
+
 def xp_for(s):
+    if s["mode"] == "manual":
+        return 0
     if s["penalty"] == "DNF":
         return 2
     return 10 + (20 if s["mode"] == "daily" else 0) + (5 if s["mode"] == "battle" else 0)
@@ -990,7 +999,7 @@ def quest_weeks():
                                               "ghost": 0, "daily": 0})
 
     for s in db["solves"]:
-        if s["mode"] == "import":
+        if not timed(s):
             continue
         week = bucket(s["ts"])
         week["solves"] += 1
@@ -1066,12 +1075,29 @@ with st.sidebar:
     section = st.selectbox("Section", list(menu))
     page = st.radio("Mode", menu[section], key=f"mode_{section}")
     own = custom_events()
-    groups = list(BUILT_IN) + (["My events"] if own else [])
-    group = st.selectbox("Category", groups)
-    names = list(own) if group == "My events" else [key for key, _, _ in BUILT_IN[group]]
-    event = st.selectbox("Event", names, index=names.index("3x3") if "3x3" in names else 0,
-                         key=f"event_{group}")
-    session = st.number_input("Session", 1, 15, 1)
+    events_in = {g: [key for key, _, _ in items] for g, items in BUILT_IN.items()}
+    if own:
+        events_in["My events"] = list(own)
+
+    # Each session remembers its own event, as in csTimer.
+    session = st.number_input("Session", 1, 15, key="session")
+    saved = db.get("session_events", {}).get(str(session))
+    if ss.get("shown_session") != session:
+        ss.shown_session = session
+        used = [x["event"] for x in db["solves"] if x["session"] == session]
+        wanted = saved or (used[-1] if used else "3x3")
+        home = next((g for g in events_in if wanted in events_in[g]), "WCA")
+        ss.group = home
+        ss[f"event_{home}"] = wanted if wanted in events_in[home] else "3x3"
+    if ss.get("group") not in events_in:
+        ss.group = "WCA"
+    group = st.selectbox("Category", list(events_in), key="group")
+    ss.setdefault(f"event_{group}", events_in[group][0])
+    if ss[f"event_{group}"] not in events_in[group]:
+        ss[f"event_{group}"] = events_in[group][0]
+    event = st.selectbox("Event", events_in[group], key=f"event_{group}")
+    if event != saved:
+        change(lambda d: d.setdefault("session_events", {}).update({str(session): event}))
     inspection = st.toggle("15s inspection", value=False)
     with st.expander("Timer options"):
         st.toggle("Hide time while solving", key="opt_hide")
@@ -1085,7 +1111,7 @@ with st.sidebar:
     st.write(f"{pets[min((level - 1) // 3, 4)]} {mood}")
     c1, c2 = st.columns(2)
     c1.metric("Streak", f"{streak()} 🔥")
-    done = sum(s["mode"] != "import" for s in db["solves"])
+    done = sum(map(timed, db["solves"]))
     if done >= 25:
         c2.metric("Elo", db["elo"])
     else:
@@ -1096,6 +1122,15 @@ with st.sidebar:
 if "party" in ss:
     st.balloons()
     st.success(ss.pop("party"))
+
+
+def parse_time(text):
+    """'12.34' or '1:05.20' -> seconds; None if it isn't a sensible time."""
+    match = re.fullmatch(r"(?:(\d{1,3}):(?=[0-5]\d(?:\D|$)))?(\d{1,4}(?:[.,]\d{1,3})?)", text.strip())
+    if not match:
+        return None
+    seconds = int(match[1] or 0) * 60 + float(match[2].replace(",", "."))
+    return round(seconds, 3) if seconds > 0 else None
 
 
 def mine():
@@ -1156,7 +1191,7 @@ def pick_ghost(event):
     if recent and recent < math.inf:
         options["My current ao5"] = recent
     for name, other in load_all()["players"].items():
-        best = min(times(other["solves"]), default=math.inf)
+        best = min(times(list(filter(timed, other["solves"]))), default=math.inf)
         if name != player and best < math.inf:
             options[f"{name}'s best"] = best
     choice = st.selectbox("Ghost race", list(options), key="ghost_choice") if len(options) > 1 else "Off"
@@ -1752,7 +1787,7 @@ def lessons_page():
 
 
 def goal_value(event, kind):
-    times = [value(x) for x in db["solves"] if x["event"] == event]
+    times = [value(x) for x in db["solves"] if x["event"] == event and timed(x)]
     best = min(times, default=math.inf) if kind == "single" else best_average(times, int(kind[2:]))
     return None if best is None or math.isinf(best) else best
 
@@ -1883,7 +1918,7 @@ def leaderboard_page():
     st.header(f"Leaderboard: {event}")
     rows = []
     for name, data in load_all()["players"].items():
-        times = [value(x) for x in data["solves"] if x["event"] == event and x["mode"] != "import"]
+        times = [value(x) for x in data["solves"] if x["event"] == event and timed(x)]
         if times:
             single, five = min(times), best_average(times, 5)
             rows.append((single, {"player": name, "best single": fmt(single), "best ao5": fmt(five),
@@ -1933,7 +1968,7 @@ DARES = [("Do 10 solves today", "solves", 10), ("Time 8 trainer cases today", "t
 def daily_dare():
     today = dt.date.today()
     text, kind, goal = DARES[today.toordinal() % len(DARES)]
-    solves = [x for x in db["solves"] if x["mode"] != "import"
+    solves = [x for x in db["solves"] if timed(x)
               and dt.date.fromtimestamp(x["ts"]) == today]
     if kind == "solves":
         done = len(solves)
@@ -2138,6 +2173,19 @@ elif page == "Timer":
     if "ghost_msg" in ss:
         won, message = ss.pop("ghost_msg")
         (st.success if won else st.info)(message)
+    with st.expander("Enter a time manually"):
+        with st.form("manual_entry", clear_on_submit=True):
+            typed = st.text_input("Time", placeholder="12.34 or 1:05.20")
+            penalty = st.radio("Penalty", ["OK", "+2", "DNF"], horizontal=True)
+            st.caption("Saved with the scramble shown above. Typed times count in your stats, "
+                       "but don't earn tokens or XP or appear on the leaderboard.")
+            if st.form_submit_button("Save time"):
+                seconds = parse_time(typed)
+                if seconds is None:
+                    st.error("Type a time like 12.34 or 1:05.20.")
+                else:
+                    record({"time": seconds, "penalty": penalty}, event, scr, "manual", session)
+                    st.rerun()
     if st.button("Skip scramble"):
         ss.pop("scr")
         st.rerun()
