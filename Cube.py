@@ -352,6 +352,7 @@ export default function ({ data, parentElement, setTriggerValue }) {
   const say = (text) => { hint.textContent = text; };
   const steps = data.steps || [];
   let marks = [];
+  let called = 0;
   const bar = parentElement.querySelector('#bar');
   const gtext = parentElement.querySelector('#gtext');
   parentElement.querySelector('#ghost').hidden = !data.ghost;
@@ -369,7 +370,7 @@ export default function ({ data, parentElement, setTriggerValue }) {
     const now = performance.now();
     if (state === 'running') {
       const run = (now - t0) / 1000;
-      clock.textContent = run.toFixed(2);
+      clock.textContent = data.hide ? 'solving' : run.toFixed(2);
       if (data.ghost) {
         bar.style.width = Math.min(100, 100 * run / data.ghost) + '%';
         if (run > data.ghost) gtext.textContent = 'The ghost has finished!';
@@ -377,6 +378,12 @@ export default function ({ data, parentElement, setTriggerValue }) {
     }
     else if (inspect0) {
       const e = (now - inspect0) / 1000;
+      if (data.voice && window.speechSynthesis) {
+        for (const mark of [8, 12]) if (e >= mark && called < mark) {
+          called = mark;
+          speechSynthesis.speak(new SpeechSynthesisUtterance(mark + ' seconds'));
+        }
+      }
       penalty = e > 17 ? 'DNF' : e > 15 ? '+2' : 'OK';
       clock.textContent = penalty === 'OK' ? Math.ceil(15 - e) : penalty;
     }
@@ -400,7 +407,7 @@ export default function ({ data, parentElement, setTriggerValue }) {
     }
     if (state === 'done' || wait) return;
     if (data.inspection && !inspect0) {
-      inspect0 = performance.now(); wait = true;
+      inspect0 = performance.now(); wait = true; called = 0;
       say('Inspecting. Hold, then release to start'); tick(); return;
     }
     state = 'holding'; colour('#e03131');
@@ -461,7 +468,8 @@ def speed_timer(key, solve_id, inspection, on_solve, steps=(), ghost=None):
             on_solve(result)
 
     _timer(data={"id": solve_id, "inspection": inspection, "steps": list(steps), "ghost": ghost,
-                "theme": THEMES.get(load_equipped("theme"))}, key=full_key, on_solve_change=fire)
+                "theme": THEMES.get(load_equipped("theme")),
+                "hide": ss.get("opt_hide", False), "voice": ss.get("opt_voice", False)}, key=full_key, on_solve_change=fire)
 
 
 # ---------- app ----------
@@ -1016,6 +1024,13 @@ def achievements():
         ("👑 Sub-10 3x3", any(t < 10 for t in three)),
         ("📅 Daily challenger", any(s["mode"] == "daily" for s in solves)),
         ("🤖 Bot slayer", any(b["won"] for b in db["battles"])),
+        ("🏁 1,000 solves", len(solves) >= 1000),
+        ("🌙 Night owl", any(dt.datetime.fromtimestamp(s["ts"]).hour < 5 for s in solves)),
+        ("🌅 Early bird", any(5 <= dt.datetime.fromtimestamp(s["ts"]).hour < 7 for s in solves)),
+        ("🎲 Explorer", len({s["event"] for s in solves}) >= 5),
+        ("🔥 30-day streak", streak() >= 30),
+        ("📚 100 drills", len(db.get("training", [])) >= 100),
+        ("🏟️ Competitor", bool(db.get("comps"))),
         ("🧩 Big cuber", any(s["event"] in ("5x5", "6x6", "7x7") for s in solves)),
     ]
 
@@ -1042,8 +1057,14 @@ with st.sidebar:
                 else:
                     change(lambda d: d.update(pw=hash_password(fresh)))
                     st.success("Password saved.")
-    page = st.radio("Mode", ["Timer", "Race", "Bot battle", "Daily challenge", "Trainers",
-                             "Lessons", "Library", "Replay", "Coach", "Stats", "Goals", "Shop", "Mosaic", "Add events", "Trophies & data"])
+    menu = {
+        "Play": ["Timer", "Race", "Competition", "Bot battle", "Daily challenge"],
+        "Practise": ["Trainers", "Lessons", "Library", "Replay", "Drills", "TPS calculator", "Coach"],
+        "Progress": ["Stats", "Goals", "Leaderboard", "Activity", "Trophies & data"],
+        "Extras": ["Shop", "Patterns", "Mosaic", "Alg tools", "Add events"],
+    }
+    section = st.selectbox("Section", list(menu))
+    page = st.radio("Mode", menu[section], key=f"mode_{section}")
     own = custom_events()
     groups = list(BUILT_IN) + (["My events"] if own else [])
     group = st.selectbox("Category", groups)
@@ -1052,10 +1073,16 @@ with st.sidebar:
                          key=f"event_{group}")
     session = st.number_input("Session", 1, 15, 1)
     inspection = st.toggle("15s inspection", value=False)
+    with st.expander("Timer options"):
+        st.toggle("Hide time while solving", key="opt_hide")
+        st.toggle("Say 8 and 12 seconds in inspection", key="opt_voice")
     xp = sum(map(xp_for, db["solves"])) + quest_xp()
     level = int((xp / 50) ** 0.5) + 1
     low, high = 50 * (level - 1) ** 2, 50 * level ** 2
     st.progress((xp - low) / (high - low), text=f"Level {level} · {xp} XP")
+    pets = ["🥚 Egg", "🐣 Hatchling", "🐥 Chick", "🦉 Owl", "🐉 Dragon"]
+    mood = "is fired up" if streak() >= 3 else "is happy" if streak() else "misses you"
+    st.write(f"{pets[min((level - 1) // 3, 4)]} {mood}")
     c1, c2 = st.columns(2)
     c1.metric("Streak", f"{streak()} 🔥")
     done = sum(s["mode"] != "import" for s in db["solves"])
@@ -1394,6 +1421,11 @@ def trainer_page():
 
     pool = list(cases)
     if cases:
+        presets = {"OLL": {"All cases": [], "2-look: corner step": [str(i) for i in range(21, 28)]},
+                   "PLL": {"All cases": [], "2-look set": ["T", "Y", "Ua", "Ub", "H", "Z"]}}
+        if step in presets:
+            preset = st.selectbox("Beginner sets", list(presets[step]), key=f"preset_{step}")
+            pool = presets[step][preset] or pool
         chosen = st.multiselect("Cases to practise (empty means all)", pool,
                                 format_func=lambda c: case_label(step, c), key=f"pick_{step}")
         pool = chosen or pool
@@ -1807,6 +1839,287 @@ def shop_page():
             st.write(f"{amount:+} 🪙 · {why} · {dt.date.fromtimestamp(when)}")
 
 
+# ---------- competition, boards and extras ----------
+def competition_page():
+    st.header(f"Competition: {event}")
+    st.caption("Five solves with 15s inspection. Best and worst are dropped. No retries.")
+    comp = ss.get("comp")
+    if not comp or comp["event"] != event:
+        if st.button("Start a round", type="primary"):
+            ss.comp = {"event": event, "times": [], "scr": new_scramble(event)}
+            st.rerun()
+    else:
+        for i, t in enumerate(comp["times"], 1):
+            st.write(f"Solve {i}: **{fmt(t)}**")
+        if len(comp["times"]) < 5:
+            st.subheader(f"Solve {len(comp['times']) + 1} of 5")
+            show_scramble(event, comp["scr"])
+
+            def submit(r):
+                record(r, event, comp["scr"], "comp", session)
+                comp["times"].append(value(r))
+                comp["scr"] = new_scramble(comp["event"])
+                if len(comp["times"]) == 5:
+                    result = average(comp["times"], 5)
+                    entry = {"event": comp["event"], "ts": time.time(), "best": min(comp["times"]),
+                             "ao5": None if math.isinf(result) else result}
+                    change(lambda d: d.setdefault("comps", []).append(entry))
+
+            speed_timer("comp", ss.n, True, submit)
+        else:
+            st.success(f"Official average: {fmt(average(comp['times'], 5))}")
+            if st.button("Done"):
+                ss.pop("comp")
+                st.rerun()
+    past = [c for c in db.get("comps", []) if c["event"] == event]
+    if past:
+        st.subheader("Past rounds")
+        st.dataframe(pd.DataFrame([{"date": dt.date.fromtimestamp(c["ts"]).isoformat(),
+                                    "average": "DNF" if c["ao5"] is None else fmt(c["ao5"]),
+                                    "best": fmt(c["best"])} for c in reversed(past)]), hide_index=True)
+
+
+def leaderboard_page():
+    st.header(f"Leaderboard: {event}")
+    rows = []
+    for name, data in load_all()["players"].items():
+        times = [value(x) for x in data["solves"] if x["event"] == event and x["mode"] != "import"]
+        if times:
+            single, five = min(times), best_average(times, 5)
+            rows.append((single, {"player": name, "best single": fmt(single), "best ao5": fmt(five),
+                                  "solves": len(times)}))
+    if not rows:
+        st.info("No times for this event yet.")
+        return
+    table = [{"rank": i, **row} for i, (_, row) in enumerate(sorted(rows, key=lambda r: r[0]), 1)]
+    st.dataframe(pd.DataFrame(table), hide_index=True)
+
+
+def activity_page():
+    st.header("Activity")
+    counts = {}
+    for item in db["solves"] + db.get("training", []):
+        if item.get("mode") != "import":
+            day = dt.date.fromtimestamp(item["ts"])
+            counts[day] = counts.get(day, 0) + 1
+    today = dt.date.today()
+    start = today - dt.timedelta(today.weekday() + 7 * 25)
+    weeks = []
+    for week in range(26):
+        cells = ""
+        for weekday in range(7):
+            day = start + dt.timedelta(7 * week + weekday)
+            number = counts.get(day, 0)
+            shade = "#8882" if not number else f"rgba(47,158,68,{min(1, 0.3 + number / 30):.2f})"
+            if day > today:
+                shade = "transparent"
+            cells += (f"<div title='{day}: {number}' style='width:13px;height:13px;margin:2px;"
+                      f"border-radius:3px;background:{shade}'></div>")
+        weeks.append(f"<div>{cells}</div>")
+    st.markdown(f"<div style='display:flex;overflow-x:auto'>{''.join(weeks)}</div>",
+                unsafe_allow_html=True)
+    st.caption("Last 26 weeks. Each column is a week, Monday at the top. Darker means more.")
+    a, b, c = st.columns(3)
+    a.metric("Days active", len(counts))
+    b.metric("Busiest day", max(counts.values(), default=0))
+    c.metric("Solving time", f"{sum(x['time'] for x in db['solves']) / 60:.0f} min")
+
+
+DARES = [("Do 10 solves today", "solves", 10), ("Time 8 trainer cases today", "train", 8),
+         ("Do 3 solves of 2x2 today", "2x2", 3), ("Do 3 Pyraminx solves today", "Pyraminx", 3),
+         ("Do 5 competition solves today", "comp", 5), ("Do 2 finger drills today", "drills", 2)]
+
+
+def daily_dare():
+    today = dt.date.today()
+    text, kind, goal = DARES[today.toordinal() % len(DARES)]
+    solves = [x for x in db["solves"] if x["mode"] != "import"
+              and dt.date.fromtimestamp(x["ts"]) == today]
+    if kind == "solves":
+        done = len(solves)
+    elif kind in ("train", "drills"):
+        key = "training" if kind == "train" else "drills"
+        done = sum(dt.date.fromtimestamp(x["ts"]) == today for x in db.get(key, []))
+    elif kind == "comp":
+        done = sum(x["mode"] == "comp" for x in solves)
+    else:
+        done = sum(x["event"] == kind for x in solves)
+    st.subheader("Today's dare")
+    st.progress(min(done / goal, 1.0), text=f"{text}: {min(done, goal)}/{goal} · 15 tokens")
+    if db.get("dare_paid") == today.isoformat():
+        st.success("Claimed for today.")
+    elif done >= goal and st.button("Claim 15 tokens", type="primary"):
+        change(lambda d: d.update(dare_paid=today.isoformat()))
+        award(player, 15, "Daily dare")
+        st.rerun()
+
+
+def drills_page():
+    st.header("Drills")
+    kind = st.radio("Drill", ["Finger speed", "Notation quiz"], horizontal=True)
+    if kind == "Notation quiz":
+        if "note_quiz" not in ss:
+            answer = random.choice(MOVES)
+            options = random.sample([m for m in MOVES if m != answer], 3) + [answer]
+            random.shuffle(options)
+            ss.note_quiz = (answer, options)
+        answer, options = ss.note_quiz
+        st.write("Which single move was applied to a solved cube? Yellow is on top, green in front.")
+        st.image(net_svg(3, apply(3, answer), 340, TRAIN_COLORS))
+        score = ss.setdefault("note_score", [0, 0])
+
+        def guess(choice):
+            score[0] += choice == answer
+            score[1] += 1
+            ss.note_said = (choice == answer, f"It was {answer}.")
+            ss.pop("note_quiz")
+
+        for col, option in zip(st.columns(4), options):
+            col.button(option, key=f"nq_{option}", on_click=guess, args=(option,))
+        if "note_said" in ss:
+            ok, message = ss.note_said
+            (st.success if ok else st.error)(("Correct! " if ok else "Not quite. ") + message)
+        st.metric("Score", f"{score[0]} / {score[1]}")
+        return
+    names = {"Sexy move": "R U R' U'", "Sledgehammer": "R' F R F'", "Sune": "R U R' U R U2 R'",
+             "T perm": PLL["T"], "Ua perm": PLL["Ua"]}
+    name = st.selectbox("Algorithm", list(names))
+    repeats = st.number_input("Times in a row", 1, 20, 3)
+    alg = names[name]
+    st.code(alg)
+    total = len(alg.split()) * int(repeats)
+    st.caption(f"Time all {int(repeats)} repeats. That's {total} moves.")
+
+    def finished(r):
+        entry = {"name": name, "tps": total / max(r["time"], 0.01), "ts": time.time()}
+        change(lambda d: d.setdefault("drills", []).append(entry))
+        ss.n += 1
+
+    speed_timer("finger", ss.n, False, finished)
+    mine_drills = [x["tps"] for x in db.get("drills", []) if x["name"] == name]
+    if mine_drills:
+        a, b = st.columns(2)
+        a.metric("Last (turns per second)", f"{mine_drills[-1]:.1f}")
+        b.metric("Best", f"{max(mine_drills):.1f}")
+        st.line_chart(pd.DataFrame({"turns per second": mine_drills}))
+
+
+PATTERNS = {
+    "Checkerboard": "M2 E2 S2",
+    "Six dots": "U D' R L' F B' U D'",
+    "Four spots": "F2 B2 U D' R2 L2 U D'",
+    "Cube in a cube": "F L F U' R U F2 L2 U' L' B D' B' L2 U",
+    "Superflip": "U R2 F B R B2 R U2 L B2 R U' D' R2 F R' L B2 U2 F2",
+}
+
+
+def patterns_page():
+    st.header("Pattern gallery")
+    name = st.selectbox("Pattern", list(PATTERNS))
+    st.write("Start from a solved cube and do these moves:")
+    st.code(PATTERNS[name])
+    st.image(net_svg(3, apply(3, PATTERNS[name]), 340))
+    st.caption("Watch it being made:")
+    show_replay(3, "", PATTERNS[name], None, f"pattern_{name}")
+
+
+def mirror(alg):
+    """Left-right mirror image of an algorithm."""
+    swap = {"R": "L", "L": "R", "r": "l", "l": "r"}
+    out = []
+    for move in alg.split():
+        base = move.rstrip("2'")
+        name = swap.get(base[0], base[0]) + base[1:]
+        if move.endswith("2"):
+            out.append(name + "2")
+        elif base in ("M", "x"):          # these turn along the mirrored axis
+            out.append(move)
+        else:
+            out.append(name if move.endswith("'") else name + "'")
+    return " ".join(out)
+
+
+def tools_page():
+    st.header("Algorithm tools")
+    alg = parse_alg(st.text_input("Algorithm", "R U R' U R U2 R'"))
+    if not alg:
+        st.warning("Use moves like R U' F2 Rw M x.")
+        return
+    st.write("**Inverse (undoes it)**")
+    st.code(inverse(alg))
+    st.write("**Mirror (for the other hand)**")
+    st.code(mirror(alg))
+    solved = apply(3, "")
+    state, order = apply(3, alg), 1
+    while state != solved and order < 2000:
+        state, order = apply(3, alg, state), order + 1
+    a, b = st.columns(2)
+    a.metric("Moves", len(alg.split()))
+    b.metric("Repeats to get back to solved", order)
+
+
+def count_turns(alg):
+    """Face, wide and slice turns. Whole-cube rotations (x, y, z) don't count."""
+    return sum(move[0] not in "xyz" for move in alg.split())
+
+
+def tps_page():
+    st.header("TPS calculator")
+    st.caption("TPS means turns per second: the number of moves divided by the time.")
+    how = st.radio("Count the moves", ["I'll type the number", "Count them from my moves"],
+                   horizontal=True)
+    if how == "I'll type the number":
+        moves = st.number_input("Moves", 1, 1000, 60)
+    else:
+        alg = parse_alg(st.text_area("Your solution or algorithm", "R U R' U' R' F R F'"))
+        if alg is None:
+            st.warning("Use moves like R U' F2 Rw M x, separated by spaces.")
+            return
+        moves = count_turns(alg)
+        st.write(f"**{moves} turns** (rotations not counted)")
+    recent = [value(x) for x in db["solves"] if x["event"] == event and not math.isinf(value(x))]
+    seconds = st.number_input("Time in seconds", 0.01, 3600.0,
+                              float(round(recent[-1], 2)) if recent else 20.0, step=0.5,
+                              help="Starts at your last solve in the sidebar's event.")
+    tps = moves / seconds
+    st.metric("Turns per second", f"{tps:.2f}")
+    st.subheader("What if?")
+    target = st.slider("Turns per second", 1.0, 15.0, float(min(15, max(1, round(tps + 1, 1)))), 0.1)
+    st.write(f"{moves} moves at {target:.1f} TPS takes **{fmt(moves / target)}**.")
+    goal = st.number_input("Time you want (seconds)", 0.5, 3600.0, 15.0)
+    st.write(f"To do {moves} moves in {fmt(goal)}, you need **{moves / goal:.2f} TPS**.")
+
+
+def backup_section():
+    st.header("Backup and restore")
+    keep = {k: v for k, v in db.items() if k != "pw"}
+    st.download_button("Download my backup", json.dumps(keep), f"cubearena-{player}.json")
+    upload = st.file_uploader("Restore from a backup", type=["json"], key="restore")
+    st.caption("Adds missing solves, practice times and goals. Tokens and passwords are not restored.")
+    if upload and st.button("Restore"):
+        try:
+            old = json.loads(upload.getvalue().decode("utf-8"))
+            merged = {}
+            for key, stamp in (("solves", "ts"), ("training", "ts"), ("goals", "id")):
+                items = {x[stamp]: x for x in old.get(key, [])}
+                if key == "solves":
+                    for x in items.values():       # reject damaged entries
+                        value(x), x["event"], x["mode"], x["session"], x["scramble"]
+                elif key == "training":
+                    for x in items.values():
+                        x["step"], x["case"], float(x["time"])
+                else:
+                    for x in items.values():
+                        x["event"], x["kind"], x["target"], x["due"], x["done"], x["start"]
+                items.update({x[stamp]: x for x in db.get(key, [])})
+                merged[key] = sorted(items.values(), key=lambda x: x[stamp])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            st.error("That file isn't a CubeArena backup.")
+        else:
+            change(lambda d: d.update(merged))
+            st.success("Restored.")
+
+
 if page == "Race":
     race_page()
 
@@ -1839,6 +2152,10 @@ elif page == "Timer":
         b.button("+2", on_click=set_penalty, args=(last, "+2"))
         c.button("DNF", on_click=set_penalty, args=(last, "DNF"))
         d.button("Delete", on_click=delete, args=(last,))
+        note_key = f"note_{last['ts']}"
+        st.text_input("Note on this solve", last.get("note", ""), max_chars=200, key=note_key,
+                      on_change=lambda: change(lambda data: [x.update(note=ss[note_key])
+                                               for x in data["solves"] if x["ts"] == last["ts"]]))
     stat_row()
     if event == "3x3":
         with st.expander("Cross solver (shortest solution, spoiler!)"):
@@ -1906,6 +2223,27 @@ elif page == "Daily challenge":
 
 elif page == "Trainers":
     trainer_page()
+
+elif page == "Competition":
+    competition_page()
+
+elif page == "Leaderboard":
+    leaderboard_page()
+
+elif page == "Activity":
+    activity_page()
+
+elif page == "Drills":
+    drills_page()
+
+elif page == "TPS calculator":
+    tps_page()
+
+elif page == "Patterns":
+    patterns_page()
+
+elif page == "Alg tools":
+    tools_page()
 
 elif page == "Lessons":
     lessons_page()
@@ -2024,12 +2362,13 @@ elif page == "Stats":
         st.write(f"Best ao5: **{fmt(best_average(times, 5))}** · "
                  f"Best ao12: **{fmt(best_average(times, 12))}**")
         table = pd.DataFrame([{"#": i, "time": fmt(value(s)), "penalty": s["penalty"],
-                               "mode": s["mode"], "scramble": s["scramble"]}
+                               "mode": s["mode"], "note": s.get("note", ""), "scramble": s["scramble"]}
                               for i, s in enumerate(solves, 1)])
         st.dataframe(table.iloc[::-1], hide_index=True)
         st.download_button("Download CSV", table.to_csv(index=False), "solves.csv")
 
 else:
+    daily_dare()
     st.header("Weekly quests")
     st.caption("New week every Monday. Finished quests add bonus XP.")
     for done, (quest, goal, bonus) in zip(this_week(), QUESTS):
@@ -2040,6 +2379,8 @@ else:
         if i % 3 == 0:
             cols = st.columns(3)
         (cols[i % 3].success if got else cols[i % 3].info)(label if got else f"🔒 {label}")
+
+    backup_section()
 
     st.header("csTimer import / export")
     st.caption("Imported solves are filed under the event chosen in the sidebar.")
