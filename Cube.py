@@ -2,6 +2,7 @@
 import datetime as dt
 import hashlib
 import heapq
+import html
 import io
 import json
 import math
@@ -21,6 +22,12 @@ import streamlit as st
 from PIL import Image, ImageDraw, ImageOps
 
 st.set_page_config(page_title="CubeArena", page_icon="🧊", layout="wide")
+st.html("""<style>
+.block-container {max-width: 920px; padding-top: 3rem;}
+[data-testid="stAppDeployButton"] {display: none;}
+.scramble {font: 600 clamp(17px, 2.6vw, 25px)/1.6 monospace; text-align: center; padding: 14px 16px;
+           border: 1px solid rgba(128,128,128,.25); border-radius: 12px; overflow-wrap: anywhere;}
+</style>""")
 
 # ---------- cube engine ----------
 FACES = "URFDLB"
@@ -1055,34 +1062,17 @@ PET_FAMILIES = {
 with st.sidebar:
     st.title("🧊 CubeArena")
     title = db.get("equipped", {}).get("title")
-    avatar = db.get("equipped", {}).get("avatar")
-    st.write(f"Playing as {avatar or ''} **{player}**" + (f" · *{title}*" if title else ""))
-    st.write(f"🪙 **{db.get('tokens', 0)}** tokens")
-    if st.button("Switch player"):
-        st.query_params.clear()
-        ss.clear()
-        st.rerun()
-    with st.expander("Change password" if db.get("pw") else "Set a password"):
-        with st.form("password_form", clear_on_submit=True):
-            current = st.text_input("Current password", type="password") if db.get("pw") else ""
-            fresh = st.text_input("New password", type="password")
-            again = st.text_input("New password again", type="password")
-            if st.form_submit_button("Save"):
-                if db.get("pw") and not password_ok(current, db["pw"]):
-                    st.error("Current password is wrong.")
-                elif len(fresh) < 4 or fresh != again:
-                    st.error("Use at least 4 characters, typed the same twice.")
-                else:
-                    change(lambda d: d.update(pw=hash_password(fresh)))
-                    st.success("Password saved.")
+    avatar = db.get("equipped", {}).get("avatar", "")
+    st.markdown(f"{avatar} **{player}** · 🪙 {db.get('tokens', 0)}" + (f"  \n*{title}*" if title else ""))
     menu = {
         "Play": ["Timer", "Race", "Virtual cube", "Competition", "Bot battle", "Daily challenge"],
         "Practise": ["Trainers", "Lessons", "Library", "Replay", "Drills", "TPS calculator", "Solvers", "Coach"],
         "Progress": ["Stats", "Sessions", "Profile", "Friends", "Goals", "Leaderboard", "Activity", "Trophies & data"],
         "Extras": ["Shop", "Patterns", "Mosaic", "Alg tools", "Add events"],
     }
-    section = st.selectbox("Section", list(menu))
-    page = st.radio("Mode", menu[section], key=f"mode_{section}")
+    section = st.selectbox("Section", list(menu), label_visibility="collapsed")
+    page = st.radio("Mode", menu[section], key=f"mode_{section}", label_visibility="collapsed")
+    st.divider()
     own = custom_events()
     events_in = {g: [key for key, _, _ in items] for g, items in BUILT_IN.items()}
     if own:
@@ -1109,27 +1099,43 @@ with st.sidebar:
     event = st.selectbox("Event", events_in[group], key=f"event_{group}")
     if event != saved:
         change(lambda d: d.setdefault("session_events", {}).update({str(session): event}))
-    inspection = st.toggle("15s inspection", value=False)
-    with st.expander("Timer options"):
+    with st.expander("Timer settings"):
+        inspection = st.toggle("15s inspection", value=False)
         st.toggle("Hide time while solving", key="opt_hide")
         st.toggle("Say 8 and 12 seconds in inspection", key="opt_voice")
+
+    st.divider()
     xp = sum(map(xp_for, db["solves"])) + quest_xp()
     level = int((xp / 50) ** 0.5) + 1
     low, high = 50 * (level - 1) ** 2, 50 * level ** 2
-    st.progress((xp - low) / (high - low), text=f"Level {level} · {xp} XP")
     default_pet = ["🥚 Egg", "🐣 Hatchling", "🐥 Chick", "🦉 Owl", "🐉 Dragon"]
     pets = PET_FAMILIES.get(db.get("equipped", {}).get("pet"), default_pet)
     mood = "is fired up" if streak() >= 3 else "is happy" if streak() else "misses you"
-    st.write(f"{pets[min((level - 1) // 3, 4)]} {mood}")
-    c1, c2 = st.columns(2)
-    c1.metric("Streak", f"{streak()} 🔥")
+    st.progress((xp - low) / (high - low), text=f"Level {level} · {xp} XP")
+    st.caption(f"{pets[min((level - 1) // 3, 4)]} {mood}")
     done = sum(map(timed, db["solves"]))
-    if done >= 25:
-        c2.metric("Elo", db["elo"])
-    else:
-        c2.caption(f"Do 25 solves to see your Elo ({done}/25)")
-    finished = sum(done >= goal for done, (_, goal, _) in zip(this_week(), QUESTS))
-    st.caption(f"Weekly quests: {finished}/{len(QUESTS)} done")
+    elo = f"Elo {db['elo']}" if done >= 25 else f"Do 25 solves to see your Elo ({done}/25)"
+    finished = sum(value_ >= goal for value_, (_, goal, _) in zip(this_week(), QUESTS))
+    st.caption(f"🔥 {streak()}-day streak · Quests {finished}/{len(QUESTS)}  \n{elo}")
+
+    with st.expander("Account"):
+        if st.button("Switch player"):
+            st.query_params.clear()
+            ss.clear()
+            st.rerun()
+        with st.form("password_form", clear_on_submit=True, border=False):
+            st.markdown("**Change password**" if db.get("pw") else "**Set a password**")
+            current = st.text_input("Current password", type="password") if db.get("pw") else ""
+            fresh = st.text_input("New password", type="password")
+            again = st.text_input("New password again", type="password")
+            if st.form_submit_button("Save password"):
+                if db.get("pw") and not password_ok(current, db["pw"]):
+                    st.error("Current password is wrong.")
+                elif len(fresh) < 4 or fresh != again:
+                    st.error("Use at least 4 characters, typed the same twice.")
+                else:
+                    change(lambda d: d.update(pw=hash_password(fresh)))
+                    st.success("Password saved.")
 
 if "party" in ss:
     st.snow() if db.get("equipped", {}).get("party") == "Snowfall" else st.balloons()
@@ -1156,8 +1162,9 @@ def stat_row():
     items = [("Solves", len(times)), ("Best", fmt(min(finite, default=None))), ("mo3", fmt(mo3)),
              ("ao5", fmt(average(times, 5))), ("ao12", fmt(average(times, 12))),
              ("ao100", fmt(average(times, 100)))]
-    for col, (label, val) in zip(st.columns(len(items)), items):
-        col.metric(label, val)
+    with st.container(horizontal=True):
+        for label, val in items:
+            st.metric(label, val, border=True)
 
 
 def show_scramble(ev, scr):
@@ -1171,10 +1178,10 @@ def show_scramble(ev, scr):
     if "\n" in scr or len(scr) > 160:
         st.code(scr, language=None, wrap_lines=True)
     else:
-        st.markdown(f"### `{scr}`")
+        st.html(f"<div class='scramble'>{html.escape(scr)}</div>")
     image = picture(ev, scr)
     if image:
-        with st.expander("Scramble preview", expanded=True):
+        with st.expander("Scramble preview"):
             st.image(image)
 
 
@@ -2645,19 +2652,46 @@ elif page == "Timer":
         ss.n += 1
     scr = ss.scr
     show_scramble(event, scr)
-    steps = []
-    if st.toggle("Step splits (tap at the end of each step)"):
-        usual = ", ".join(STEPS) if event in ("3x3", "3x3 OH") else "Step 1, Step 2"
-        names = st.text_input("Steps, separated by commas", usual, key=f"steps_{event}")
-        steps = [n.strip() for n in names.split(",") if n.strip()][:8]
-    ghost = pick_ghost(event)
-    speed_timer("solo", ss.n, inspection,
-                lambda r: record({**r, "steps": steps}, event, scr, "solo", session, ghost), steps, ghost)
-    if "ghost_msg" in ss:
-        won, message = ss.pop("ghost_msg")
-        (st.success if won else st.info)(message)
+    timer_area = st.container()
+    result_area = st.container()
+    stat_row()
+
+    with st.expander("Solve options: splits, ghost, skip"):
+        steps = []
+        if st.toggle("Step splits (tap at the end of each step)"):
+            cfop = event in ("3x3", "3x3 OH")
+            count = int(st.number_input("Number of steps", 2, 8, 4 if cfop else 2, key=f"steps_{event}"))
+            # Four steps on 3x3 keep their CFOP names, so Stats can compare them.
+            steps = STEPS if cfop and count == 4 else [f"Step {i}" for i in range(1, count + 1)]
+        ghost = pick_ghost(event)
+        if st.button("Skip scramble"):
+            ss.pop("scr")
+            st.rerun()
+
+    with timer_area:
+        speed_timer("solo", ss.n, inspection,
+                    lambda r: record({**r, "steps": steps}, event, scr, "solo", session, ghost),
+                    steps, ghost)
+
+    with result_area:
+        if "ghost_msg" in ss:
+            won, message = ss.pop("ghost_msg")
+            (st.success if won else st.info)(message)
+        if mine():
+            last = mine()[-1]
+            penalty_note = "" if last["penalty"] == "OK" else f" ({last['penalty']})"
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.markdown(f"Last: **{fmt(value(last))}**{penalty_note}", width="content")
+                for label in ("OK", "+2", "DNF"):
+                    st.button(label, on_click=set_penalty, args=(last, label))
+                st.button("Delete", on_click=delete, args=(last,))
+            if last.get("splits"):
+                with st.container(horizontal=True):
+                    for step, split in zip(last.get("steps", STEPS), last["splits"]):
+                        st.metric(step, f"{split:.2f}")
+
     with st.expander("Enter a time manually"):
-        with st.form("manual_entry", clear_on_submit=True):
+        with st.form("manual_entry", clear_on_submit=True, border=False):
             typed = st.text_input("Time", placeholder="12.34 or 1:05.20")
             penalty = st.radio("Penalty", ["OK", "+2", "DNF"], horizontal=True)
             st.caption("Saved with the scramble shown above. Typed times count in your stats, "
@@ -2669,28 +2703,15 @@ elif page == "Timer":
                 else:
                     record({"time": seconds, "penalty": penalty}, event, scr, "manual", session)
                     st.rerun()
-    if st.button("Skip scramble"):
-        ss.pop("scr")
-        st.rerun()
     if mine():
         last = mine()[-1]
-        st.write(f"Last solve: **{fmt(value(last))}** ({last['penalty']})")
-        if last.get("splits"):
-            for col, step, split in zip(st.columns(len(last["splits"])), last.get("steps", STEPS),
-                                        last["splits"]):
-                col.metric(step, f"{split:.2f}")
-        a, b, c, d = st.columns(4)
-        a.button("OK", on_click=set_penalty, args=(last, "OK"))
-        b.button("+2", on_click=set_penalty, args=(last, "+2"))
-        c.button("DNF", on_click=set_penalty, args=(last, "DNF"))
-        d.button("Delete", on_click=delete, args=(last,))
-        note_key = f"note_{last['ts']}"
-        st.text_input("Note on this solve", last.get("note", ""), max_chars=200, key=note_key,
-                      on_change=lambda: change(lambda data: [x.update(note=ss[note_key])
-                                               for x in data["solves"] if x["ts"] == last["ts"]]))
-    stat_row()
+        with st.expander("Note on the last solve"):
+            note_key = f"note_{last['ts']}"
+            st.text_input("Note", last.get("note", ""), max_chars=200, key=note_key,
+                          on_change=lambda: change(lambda data: [x.update(note=ss[note_key])
+                                                   for x in data["solves"] if x["ts"] == last["ts"]]))
     if event == "3x3":
-        with st.expander("Cross solver (shortest solution, spoiler!)"):
+        with st.expander("Cross solver (spoiler)"):
             colour = st.selectbox("Cross colour", ["Yellow", "White", "Green", "Blue", "Red", "Orange"])
             face = {"White": "U", "Yellow": "D", "Green": "F", "Blue": "B",
                     "Red": "R", "Orange": "L"}[colour]
