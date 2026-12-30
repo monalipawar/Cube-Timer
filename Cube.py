@@ -361,6 +361,7 @@ export default function ({ data, parentElement, setTriggerValue }) {
   const stepHint = () => say(steps.length
     ? 'Tap when ' + steps[marks.length] + ' is done' : 'Any key or tap to stop');
   if (data.theme) { pad.style.background = data.theme[0]; pad.style.color = data.theme[1]; }
+  if (data.font) clock.style.fontFamily = data.font;
   const idleHint = () => say(data.inspection
     ? 'Press space / tap to start inspection' : 'Hold space / finger, release to start');
   const colour = (c) => { clock.style.color = c || ''; };
@@ -469,6 +470,7 @@ def speed_timer(key, solve_id, inspection, on_solve, steps=(), ghost=None):
 
     _timer(data={"id": solve_id, "inspection": inspection, "steps": list(steps), "ghost": ghost,
                 "theme": THEMES.get(load_equipped("theme")),
+                "font": FONTS.get(load_equipped("font")),
                 "hide": ss.get("opt_hide", False), "voice": ss.get("opt_voice", False)}, key=full_key, on_solve_change=fire)
 
 
@@ -919,6 +921,7 @@ def record(result, event, scr, mode, session, ghost=None):
              "scramble": scr, "mode": mode, "session": session, "ts": time.time()}
     if result.get("splits"):
         solve["splits"] = result["splits"]
+        solve["steps"] = result.get("steps", STEPS)
     if ghost:
         gap = ghost - value(solve)
         solve["beat_ghost"] = gap > 0
@@ -1044,10 +1047,16 @@ def achievements():
     ]
 
 
+PET_FAMILIES = {
+    "Cat family": ["🧶 Yarn", "🐱 Kitten", "🐈 Cat", "🐅 Tiger", "🦁 Lion"],
+    "Space crew": ["🪨 Rock", "🛰️ Satellite", "🚀 Rocket", "🛸 Saucer", "🌌 Galaxy"],
+    "Sea life": ["🐚 Shell", "🐠 Fish", "🐢 Turtle", "🐬 Dolphin", "🐋 Whale"]}
+
 with st.sidebar:
     st.title("🧊 CubeArena")
     title = db.get("equipped", {}).get("title")
-    st.write(f"Playing as **{player}**" + (f" · *{title}*" if title else ""))
+    avatar = db.get("equipped", {}).get("avatar")
+    st.write(f"Playing as {avatar or ''} **{player}**" + (f" · *{title}*" if title else ""))
     st.write(f"🪙 **{db.get('tokens', 0)}** tokens")
     if st.button("Switch player"):
         st.query_params.clear()
@@ -1067,9 +1076,9 @@ with st.sidebar:
                     change(lambda d: d.update(pw=hash_password(fresh)))
                     st.success("Password saved.")
     menu = {
-        "Play": ["Timer", "Race", "Competition", "Bot battle", "Daily challenge"],
-        "Practise": ["Trainers", "Lessons", "Library", "Replay", "Drills", "TPS calculator", "Coach"],
-        "Progress": ["Stats", "Goals", "Leaderboard", "Activity", "Trophies & data"],
+        "Play": ["Timer", "Race", "Virtual cube", "Competition", "Bot battle", "Daily challenge"],
+        "Practise": ["Trainers", "Lessons", "Library", "Replay", "Drills", "TPS calculator", "Solvers", "Coach"],
+        "Progress": ["Stats", "Sessions", "Profile", "Friends", "Goals", "Leaderboard", "Activity", "Trophies & data"],
         "Extras": ["Shop", "Patterns", "Mosaic", "Alg tools", "Add events"],
     }
     section = st.selectbox("Section", list(menu))
@@ -1081,6 +1090,8 @@ with st.sidebar:
 
     # Each session remembers its own event, as in csTimer.
     session = st.number_input("Session", 1, 15, key="session")
+    if str(session) in db.get("session_names", {}):
+        st.caption(db["session_names"][str(session)])
     saved = db.get("session_events", {}).get(str(session))
     if ss.get("shown_session") != session:
         ss.shown_session = session
@@ -1106,7 +1117,8 @@ with st.sidebar:
     level = int((xp / 50) ** 0.5) + 1
     low, high = 50 * (level - 1) ** 2, 50 * level ** 2
     st.progress((xp - low) / (high - low), text=f"Level {level} · {xp} XP")
-    pets = ["🥚 Egg", "🐣 Hatchling", "🐥 Chick", "🦉 Owl", "🐉 Dragon"]
+    default_pet = ["🥚 Egg", "🐣 Hatchling", "🐥 Chick", "🦉 Owl", "🐉 Dragon"]
+    pets = PET_FAMILIES.get(db.get("equipped", {}).get("pet"), default_pet)
     mood = "is fired up" if streak() >= 3 else "is happy" if streak() else "misses you"
     st.write(f"{pets[min((level - 1) // 3, 4)]} {mood}")
     c1, c2 = st.columns(2)
@@ -1120,7 +1132,7 @@ with st.sidebar:
     st.caption(f"Weekly quests: {finished}/{len(QUESTS)} done")
 
 if "party" in ss:
-    st.balloons()
+    st.snow() if db.get("equipped", {}).get("party") == "Snowfall" else st.balloons()
     st.success(ss.pop("party"))
 
 
@@ -1201,7 +1213,7 @@ def pick_ghost(event):
 
 def split_averages():
     """Average seconds per step over solves that have splits."""
-    rows = [s["splits"] for s in mine() if len(s.get("splits", [])) == 4 and s["penalty"] != "DNF"]
+    rows = [s["splits"] for s in mine() if len(s.get("splits", [])) == 4 and s.get("steps", STEPS) == STEPS and s["penalty"] != "DNF"]
     return (len(rows), [sum(col) / len(rows) for col in zip(*rows)]) if rows else (0, [])
 
 
@@ -1562,11 +1574,31 @@ def quiz(step, cases):
 
 # ---------- shop, sounds and replay ----------
 THEMES = {"Neon": ["#0b0b1a", "#39ff88"], "Ocean": ["#06324f", "#bfefff"],
-          "Sunset": ["#4a1942", "#ffb36b"], "Gold": ["#1f1a0a", "#ffd700"]}
-SOUNDS = {"Chime": [660, 880], "Arcade": [330, 440, 550, 880], "Fanfare": [523, 523, 523, 784, 1047]}
-TITLES = {"Speedster": 60, "Algorithm Wizard": 120, "Cube Legend": 300}
-PRICES = {"theme": {"Neon": 40, "Ocean": 40, "Sunset": 80, "Gold": 200},
-          "sound": {"Chime": 20, "Arcade": 60, "Fanfare": 100}, "title": TITLES}
+          "Sunset": ["#4a1942", "#ffb36b"], "Gold": ["#1f1a0a", "#ffd700"],
+          "Forest": ["#12261a", "#b7f0a8"], "Candy": ["#ffe3f1", "#a3135c"],
+          "Lava": ["#2b0a05", "#ff7a3d"], "Ice": ["#e8f7ff", "#0b4f7a"],
+          "Galaxy": ["#140b2e", "#d5b8ff"]}
+SOUNDS = {"Chime": [660, 880], "Arcade": [330, 440, 550, 880], "Fanfare": [523, 523, 523, 784, 1047],
+          "Level up": [392, 523, 659, 784, 1047], "Bell": [1319, 1047], "Power down": [784, 587, 392]}
+FONTS = {"Serif": "Georgia, serif", "Rounded": "'Trebuchet MS', sans-serif",
+         "Typewriter": "'Courier New', monospace", "Poster": "Impact, 'Arial Black', sans-serif"}
+CUBES = {
+    "Pastel cube": dict(zip("URFDLB", ["#ffffff", "#ff9aa2", "#b5ead7", "#fff1a8", "#ffc89a", "#a7c7ff"])),
+    "Neon cube": dict(zip("URFDLB", ["#f5f5f5", "#ff1f5a", "#00f07c", "#f7ff00", "#ff8a00", "#00b3ff"])),
+    "Purple cube": dict(zip("URFDLB", ["#f8f8f8", "#e03131", "#2f9e44", "#ffd43b", "#ae3ec9", "#1c6dd0"])),
+}
+AVATARS = {"🦊": 30, "🐼": 30, "🐯": 50, "🤖": 60, "👽": 60, "🧙": 80, "🦄": 100, "👑": 250}
+TITLES = {"Speedster": 60, "Algorithm Wizard": 120, "Cube Legend": 300, "Cross Master": 80,
+          "F2L Ninja": 90, "Night Cuber": 50, "Lucky Skipper": 70, "Grandmaster": 500}
+CELEBRATIONS = {"Snowfall": 80}           # replaces balloons
+PRICES = {"theme": {"Neon": 40, "Ocean": 40, "Sunset": 80, "Gold": 200, "Forest": 50, "Candy": 60,
+                    "Lava": 90, "Ice": 70, "Galaxy": 150},
+          "sound": {"Chime": 20, "Arcade": 60, "Fanfare": 100, "Level up": 80, "Bell": 30,
+                    "Power down": 40},
+          "font": {"Serif": 30, "Rounded": 30, "Typewriter": 40, "Poster": 60},
+          "cube": {"Pastel cube": 70, "Neon cube": 90, "Purple cube": 50},
+          "avatar": AVATARS, "pet": {"Cat family": 100, "Space crew": 120, "Sea life": 100},
+          "party": CELEBRATIONS, "title": TITLES}
 
 _sound = st.components.v2.component(
     "victory_sound", html="<span></span>",
@@ -1850,11 +1882,22 @@ def shop_page():
     st.caption("Earn tokens: win a race solve (5), win a tournament (50), beat a bot (10) or a "
                "friend's ghost (10, once a day each), new best single (5) or ao5 (10), reach a goal "
                "(30), and keep a streak of 2+ days (up to 14 a day).")
-    for kind, heading in (("theme", "Timer themes"), ("sound", "Victory sounds"), ("title", "Titles")):
-        st.subheader(heading)
+    headings = {"theme": "Timer themes", "font": "Timer fonts", "sound": "Victory sounds",
+                "cube": "Virtual cube colours", "avatar": "Avatars", "pet": "Pet families",
+                "party": "Celebrations", "title": "Titles"}
+    for tab, (kind, heading) in zip(st.tabs(list(headings.values())), headings.items()):
         for name, price in PRICES[kind].items():
-            left, middle, right = st.columns([3, 2, 2])
+            left, middle, right = tab.columns([3, 2, 2])
             left.write(name)
+            if kind == "font":
+                left.markdown(f"<span style='font:700 24px {FONTS[name]}'>12.34</span>",
+                              unsafe_allow_html=True)
+            if kind == "cube":
+                left.markdown("".join(f"<span style='display:inline-block;width:18px;height:18px;"
+                                      f"border:1px solid #555;background:{c}'></span>"
+                                      for c in CUBES[name].values()), unsafe_allow_html=True)
+            if kind == "pet":
+                left.write(" ".join(stage.split()[0] for stage in PET_FAMILIES[name]))
             if kind == "theme":
                 bg, fg = THEMES[name]
                 left.markdown(f"<div style='background:{bg};color:{fg};padding:4px 10px;border-radius:6px;"
@@ -1991,7 +2034,11 @@ def daily_dare():
 
 def drills_page():
     st.header("Drills")
-    kind = st.radio("Drill", ["Finger speed", "Notation quiz"], horizontal=True)
+    kind = st.radio("Drill", ["Finger speed", "Notation quiz", "Metronome"], horizontal=True)
+    if kind == "Metronome":
+        st.write("Make one turn on each beat, then slowly raise the speed.")
+        _metronome(key="metronome")
+        return
     if kind == "Notation quiz":
         if "note_quiz" not in ss:
             answer = random.choice(MOVES)
@@ -2155,6 +2202,440 @@ def backup_section():
             st.success("Restored.")
 
 
+# ---------- virtual cube ----------
+_virtual = st.components.v2.component(
+    "virtual_cube",
+    html='<div id="pad" tabindex="0"><div id="clock">0.00</div><div id="view"></div>'
+         '<div id="hint"></div><div id="keys"></div></div>',
+    css="""
+#pad{text-align:center;color:var(--st-text-color);outline:none;user-select:none}
+#clock{font:700 56px monospace}
+#view svg{width:min(360px,100%);height:auto}
+#keys{display:flex;flex-wrap:wrap;gap:4px;justify-content:center;margin-top:8px}
+#keys button{min-width:48px;padding:8px;cursor:pointer;touch-action:manipulation}
+""",
+    js="""
+export default function ({ data, parentElement, setTriggerValue }) {
+  parentElement.stop?.();
+  const q = (id) => parentElement.querySelector('#' + id);
+  const n = data.n;
+  let state = data.state.split(''), t0 = 0, done = false, raf = 0, moves = [];
+  const faceOf = (f) => state.slice(f * n * n, (f + 1) * n * n);
+  const solved = () => [0,1,2,3,4,5].every((f) => faceOf(f).every((c, _, all) => c === all[0]));
+  function draw() {
+    const size = 60, cos = Math.cos(Math.PI / 6);
+    const point = (x, y, z) => [(x - z) * cos * size, ((x + z) * 0.5 - y) * size];
+    const at = {
+      0: (r, c) => [[c,n,r],[c+1,n,r],[c+1,n,r+1],[c,n,r+1]],
+      2: (r, c) => [[c,n-r,n],[c+1,n-r,n],[c+1,n-r-1,n],[c,n-r-1,n]],
+      1: (r, c) => [[n,n-r,n-c],[n,n-r,n-c-1],[n,n-r-1,n-c-1],[n,n-r-1,n-c]],
+    };
+    let shapes = '';
+    for (const f of [0, 2, 1])
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+        const pts = at[f](r, c).map((p) => point(...p).join(',')).join(' ');
+        shapes += `<polygon points="${pts}" fill="${data.colors[state[f*n*n + r*n + c]]}" ` +
+                  'stroke="#111" stroke-width="3" stroke-linejoin="round"/>';
+      }
+    const w = 2 * n * cos * size, h = 2 * n * size;
+    q('view').innerHTML =
+      `<svg viewBox="${-w/2-4} ${-n*size-4} ${w+8} ${h+8}">${shapes}</svg>`;
+  }
+  function tick() {
+    q('clock').textContent = ((performance.now() - t0) / 1000).toFixed(2);
+    raf = requestAnimationFrame(tick);
+  }
+  function turn(move) {
+    if (done || !data.perms[move]) return;
+    const next = [];
+    data.perms[move].forEach((to, from) => { next[to] = state[from]; });
+    state = next; moves.push(move); draw();
+    const rotation = 'xyz'.includes(move[0]);
+    if (!t0 && !rotation) { t0 = performance.now(); tick(); }
+    if (t0 && solved()) {
+      done = true; cancelAnimationFrame(raf);
+      const time = Math.floor((performance.now() - t0) / 10) / 100;
+      q('clock').textContent = time.toFixed(2);
+      q('hint').textContent = 'Solved! Saving...';
+      setTriggerValue('solve', { time, moves });
+    }
+  }
+  const typing = (e) => {
+    const el = e.composedPath()[0];
+    return el.tagName === 'TEXTAREA' ||
+      (el.tagName === 'INPUT' && ['text','number','password','search'].includes(el.type));
+  };
+  const keydown = (e) => {
+    if (typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+    const move = data.keys[e.key.toLowerCase()];
+    if (move) { e.preventDefault(); e.stopPropagation(); if (!e.repeat) turn(move); }
+  };
+  document.addEventListener('keydown', keydown, true);
+  q('keys').replaceChildren(...Object.entries(data.keys).map(([key, move]) => {
+    const b = document.createElement('button');
+    b.textContent = `${move} (${key})`;
+    b.onclick = () => turn(move);
+    return b;
+  }));
+  q('hint').textContent = 'Press keys or tap the buttons. The clock starts on your first turn.';
+  q('clock').textContent = '0.00';
+  draw();
+  const stop = () => { cancelAnimationFrame(raf); document.removeEventListener('keydown', keydown, true); };
+  parentElement.stop = stop;
+  return stop;
+}
+""")
+
+# the same keys as csTimer's virtual cube
+VIRTUAL_KEYS = {"i": "R", "k": "R'", "j": "U", "f": "U'", "h": "F", "g": "F'", "d": "L", "e": "L'",
+                "s": "D", "l": "D'", "w": "B", "o": "B'", ";": "y", "a": "y'", "t": "x", "b": "x'",
+                "p": "z", "q": "z'"}
+
+
+def virtual_page():
+    st.header("Virtual cube")
+    n = 2 if st.radio("Size", ["3x3", "2x2"], horizontal=True) == "2x2" else 3
+    name = f"Virtual {n}x{n}"
+    if ss.get("v_size") != n or "v_scr" not in ss:
+        ss.v_size, ss.v_scr, ss.v_id = n, new_scramble(f"{n}x{n}"), time.time()
+    scr, key = ss.v_scr, f"virtual_{ss.v_id}"
+    st.markdown(f"**Scramble (already applied):** `{scr}`")
+
+    def finished():
+        result = ss[key].solve
+        if not result:
+            return
+        moves = [m for m in result["moves"] if m in VIRTUAL_KEYS.values()]
+        end = apply(n, " ".join(moves), apply(n, scr))
+        if all(len(set(end[i:i + n * n])) == 1 for i in range(0, 6 * n * n, n * n)):
+            record({"time": result["time"], "penalty": "OK"}, name, scr, "virtual", session)
+            turns = count_turns(" ".join(moves))
+            ss.v_last = (result["time"], turns)
+            ss.pop("v_scr", None)
+
+    _virtual(data={"n": n, "state": "".join(apply(n, scr)), "colors": CUBES.get(load_equipped("cube"), COLORS), "keys": VIRTUAL_KEYS,
+                   "perms": {m: move_perm(n, m) for m in VIRTUAL_KEYS.values()}},
+             key=key, on_solve_change=finished)
+    if st.button("New scramble"):
+        ss.pop("v_scr", None)
+        st.rerun()
+    if "v_last" in ss:
+        seconds, turns = ss.v_last
+        st.success(f"Last: {fmt(seconds)}, {turns} turns, {turns / max(seconds, 0.01):.2f} TPS")
+    times = [value(x) for x in db["solves"] if x["event"] == name]
+    if times:
+        st.write(f"Best {fmt(min(times))} · ao5 {fmt(average(times, 5))} · {len(times)} solves")
+
+
+# ---------- metronome ----------
+_metronome = st.components.v2.component(
+    "metronome",
+    html='<div><button id="go">Start</button> <input id="bpm" type="range" min="30" max="400" value="120">'
+         ' <span id="label"></span></div>',
+    css="div{color:var(--st-text-color)} button{padding:8px 20px;cursor:pointer}",
+    js="""
+export default function ({ parentElement }) {
+  parentElement.stop?.();
+  const q = (id) => parentElement.querySelector('#' + id);
+  let audio = null, timer = 0;
+  const label = () => {
+    q('label').textContent = `${q('bpm').value} beats a minute (${(q('bpm').value / 60).toFixed(1)} TPS)`;
+  };
+  const beat = () => {
+    const osc = audio.createOscillator(), gain = audio.createGain();
+    osc.frequency.value = 1000;
+    gain.gain.setValueAtTime(0.2, audio.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.05);
+    osc.connect(gain).connect(audio.destination);
+    osc.start(); osc.stop(audio.currentTime + 0.06);
+  };
+  const stop = () => { clearInterval(timer); timer = 0; audio?.close(); audio = null; q('go').textContent = 'Start'; };
+  const start = () => {
+    audio = new (window.AudioContext || window.webkitAudioContext)();
+    q('go').textContent = 'Stop';
+    timer = setInterval(beat, 60000 / q('bpm').value);
+  };
+  q('go').onclick = () => (timer ? stop() : start());
+  q('bpm').oninput = () => { label(); if (timer) { stop(); start(); } };
+  label();
+  parentElement.stop = stop;
+  return stop;
+}
+""")
+
+
+# ---------- EOLine and XCross solvers ----------
+_EDGE_PAIRS = [(7, 19), (5, 10), (1, 46), (3, 37), (28, 25), (32, 16), (34, 52), (30, 43),
+               (23, 12), (21, 41), (48, 14), (50, 39)]     # first sticker sets the orientation
+
+
+@lru_cache(None)
+def eoline_table():
+    """Breadth-first search over edge orientation plus the DF and DB edges."""
+    where = {sticker: (i, k) for i, pair in enumerate(_EDGE_PAIRS) for k, sticker in enumerate(pair)}
+    perms = []
+    for move in MOVES:
+        perm = move_perm(3, move)
+        perms.append((perm, [where[perm[a]] for a, _ in _EDGE_PAIRS]))
+
+    def step(state, chosen):
+        perm, targets = chosen
+        bad, front, back = state
+        new_bad = 0
+        for i, (j, flip) in enumerate(targets):
+            if ((bad >> i) & 1) ^ flip:
+                new_bad |= 1 << j
+        return new_bad, perm[front], perm[back]
+
+    goal = (0, 28, 34)
+    dist, queue = {goal: 0}, deque([goal])
+    while queue:
+        state = queue.popleft()
+        for chosen in perms:
+            new = step(state, chosen)
+            if new not in dist:
+                dist[new] = dist[state] + 1
+                queue.append(new)
+    return dist, step, perms, goal
+
+
+def solve_eoline(alg):
+    dist, step, perms, goal = eoline_table()
+    by_name = dict(zip(MOVES, perms))
+    state = goal
+    for move in alg.split():
+        state = step(state, by_name[move])
+    out = []
+    while dist[state]:
+        for move in MOVES:
+            new = step(state, by_name[move])
+            if dist[new] == dist[state] - 1:
+                out.append(move)
+                state = new
+                break
+    return " ".join(out)
+
+
+# corner sticker and edge sticker of each bottom-layer pair
+XSLOTS = {"Front right": (29, 23), "Front left": (27, 21), "Back right": (35, 48), "Back left": (33, 50)}
+
+
+def _next_moves(last):
+    """Skip turning the same face twice, and only one order for opposite faces."""
+    skip = {"D": "U", "L": "R", "B": "F"}
+    return [m for m in MOVES if not last or (m[0] != last[0] and skip.get(m[0]) != last[0])]
+
+
+@lru_cache(None)
+def xcross_table(slot, depth=5):
+    goal = _cross_start("D") + XSLOTS[slot]
+    perms = [move_perm(3, m) for m in MOVES]
+    dist, frontier = {goal: 0}, [goal]
+    for d in range(1, depth + 1):
+        following = []
+        for s in frontier:
+            for p in perms:
+                t = (p[s[0]], p[s[1]], p[s[2]], p[s[3]], p[s[4]], p[s[5]])
+                if t not in dist:
+                    dist[t] = d
+                    following.append(t)
+        frontier = following
+    return dist
+
+
+def solve_xcross(alg, slot):
+    """Cross on the bottom plus one pair. Meets a search from each end in the middle."""
+    near, cross = xcross_table(slot), cross_table("D")
+    start = _cross_start("D") + XSLOTS[slot]
+    for move in alg.split():
+        p = move_perm(3, move)
+        start = tuple(p[i] for i in start)
+    perms = {m: move_perm(3, m) for m in MOVES}
+
+    def search(state, depth, last, path):
+        if depth == 0:
+            return path if state in near else None
+        for move in _next_moves(last):
+            p = perms[move]
+            new = tuple(p[i] for i in state)
+            if cross[new[:4]] <= depth - 1 + 5:
+                found = search(new, depth - 1, move, path + [move])
+                if found is not None:
+                    return found
+        return None
+
+    path = None
+    if start in near:
+        path, state = [], start
+    else:
+        for depth in range(1, 7):
+            path = search(start, depth, "", [])
+            if path is not None:
+                break
+        if path is None:
+            return None
+        state = start
+        for move in path:
+            state = tuple(perms[move][i] for i in state)
+    while near[state]:                     # walk the last part down to solved
+        for move in MOVES:
+            new = tuple(perms[move][i] for i in state)
+            if near.get(new, 99) == near[state] - 1:
+                path.append(move)
+                state = new
+                break
+    return " ".join(path)
+
+
+def solvers_page():
+    st.header("EOLine and XCross solvers")
+    st.caption("Apply the scramble with white on top and green in front, then follow the solution.")
+    scr = st.text_input("3x3 scramble (face turns only)", new_default_scramble())
+    moves = scr.split()
+    if not moves or any(m not in MOVES for m in moves):
+        st.warning("Use face turns only: U R F D L B, with ' or 2.")
+        return
+    kind = st.radio("Solve", ["EOLine", "XCross"], horizontal=True)
+    if kind == "EOLine":
+        st.write("Orients every edge and places the front and back bottom edges (used in ZZ).")
+        if st.button("Show solution"):
+            with st.spinner("Searching (first time takes a few seconds)"):
+                st.code(solve_eoline(scr) or "Already solved")
+    else:
+        slot = st.selectbox("Pair to include", list(XSLOTS))
+        st.write("Builds the yellow cross on the bottom together with one corner-edge pair.")
+        if st.button("Show solution"):
+            with st.spinner("Searching (can take up to a minute)"):
+                answer = solve_xcross(scr, slot)
+            if answer is None:
+                st.warning("This one needs more moves than the search covers. Try another pair.")
+            else:
+                st.code(answer or "Already solved")
+
+
+def new_default_scramble():
+    if "solver_scr" not in ss:
+        current = ss.get("scr", "")
+        usable = current and all(m in MOVES for m in current.split())
+        ss.solver_scr = current if usable else new_scramble("3x3")
+    return ss.solver_scr
+
+
+# ---------- sessions, profile, friends ----------
+def session_label(number):
+    return db.get("session_names", {}).get(str(number), f"Session {number}")
+
+
+def move_session(source, target):
+    def edit(d):
+        for x in d["solves"]:
+            if x["session"] == source:
+                x["session"] = target
+    change(edit)
+
+
+def sessions_page():
+    st.header("Sessions")
+    used = sorted({x["session"] for x in db["solves"]} | {session})
+    st.dataframe(pd.DataFrame([{"number": n, "name": session_label(n),
+                                "event": db.get("session_events", {}).get(str(n), "-"),
+                                "solves": sum(x["session"] == n for x in db["solves"])}
+                               for n in used]), hide_index=True)
+    st.caption("To switch session, change the Session number in the sidebar.")
+    st.subheader(f"Rename session {session}")
+    name = st.text_input("New name", db.get("session_names", {}).get(str(session), ""), max_chars=30,
+                         key=f"rename_{session}")
+    if st.button("Save name"):
+        def edit(d):
+            names = d.setdefault("session_names", {})
+            names[str(session)] = name.strip()
+            if not name.strip():
+                names.pop(str(session))
+        change(edit)
+        st.rerun()
+    st.subheader("Merge")
+    others = [n for n in range(1, 16) if n != session]
+    target = st.selectbox(f"Move every solve from session {session} into", others, format_func=session_label)
+    if st.button("Merge sessions"):
+        move_session(session, target)
+        st.rerun()
+    st.subheader("Delete")
+    sure = st.checkbox(f"Yes, permanently delete every solve in session {session}", key=f"sure_{session}")
+    if st.button("Delete session", disabled=not sure):
+        change(lambda d: d.update(solves=[x for x in d["solves"] if x["session"] != session]))
+        st.rerun()
+
+
+def pb_history(solves, event):
+    """Each time the best single improved: (timestamp, seconds)."""
+    best, out = math.inf, []
+    for x in sorted(solves, key=lambda x: x["ts"]):
+        if x["event"] == event and timed(x) and value(x) < best:
+            best = value(x)
+            out.append((x["ts"], best))
+    return out
+
+
+def profile_page():
+    st.header("Profile")
+    everyone = load_all()["players"]
+    names = list(everyone)
+    name = st.selectbox("Player", names, index=names.index(player) if player in names else 0)
+    data = everyone.get(name, new_player())
+    solves = [x for x in data["solves"] if timed(x)]
+    title = data.get("equipped", {}).get("title")
+    st.subheader(name + (f" · {title}" if title else ""))
+    if not solves:
+        st.info("No timed solves yet.")
+        return
+    events = [x["event"] for x in solves]
+    a, b, c, d = st.columns(4)
+    a.metric("Solves", len(solves))
+    b.metric("Favourite", max(set(events), key=events.count))
+    c.metric("Elo", data["elo"] if len(solves) >= 25 else "-")
+    d.metric("Since", dt.date.fromtimestamp(min(x["ts"] for x in solves)).strftime("%d %b %Y"))
+    st.subheader("Personal bests")
+    st.dataframe(pd.DataFrame([{"event": e, "single": fmt(min(value(x) for x in solves if x["event"] == e)),
+                                "ao5": fmt(best_average([value(x) for x in solves if x["event"] == e], 5))}
+                               for e in sorted(set(events))]), hide_index=True)
+    st.subheader(f"Best single over time: {event}")
+    history = pb_history(solves, event)
+    if not history:
+        st.caption("No times for this event. Change the event in the sidebar.")
+        return
+    if len(history) > 1:
+        st.line_chart(pd.DataFrame({"seconds": [t for _, t in history]}))
+    for when, seconds in reversed(history[-10:]):
+        st.write(f"**{fmt(seconds)}** · {dt.date.fromtimestamp(when)}")
+
+
+def friends_page():
+    st.header("Friends")
+    everyone = load_all()["players"]
+    friends = [f for f in db.get("friends", []) if f in everyone]
+    others = [n for n in everyone if n != player and n not in friends]
+    if others:
+        pick = st.selectbox("Add a player from this app", others)
+        if st.button("Add friend", type="primary"):
+            change(lambda d: d.update(friends=friends + [pick]))
+            st.rerun()
+    if not friends:
+        st.info("No friends added yet. Friends need a profile in this copy of the app.")
+        return
+    st.subheader(f"{event}: you and your friends")
+    rows = []
+    for name in [player] + friends:
+        times = [value(x) for x in everyone.get(name, db)["solves"] if x["event"] == event and timed(x)]
+        rows.append({"player": name, "best single": fmt(min(times, default=None)),
+                     "best ao5": fmt(best_average(times, 5)), "solves": len(times)})
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
+    for name in friends:
+        left, right = st.columns([4, 1])
+        left.write(name)
+        right.button("Remove", key=f"unfriend_{name}", on_click=change,
+                     args=(lambda d, n=name: d.update(friends=[f for f in d["friends"] if f != n]),))
+
+
 if page == "Race":
     race_page()
 
@@ -2165,11 +2646,13 @@ elif page == "Timer":
     scr = ss.scr
     show_scramble(event, scr)
     steps = []
-    if event in ("3x3", "3x3 OH") and st.toggle("Step splits (tap after Cross, F2L, OLL, PLL)"):
-        steps = STEPS
+    if st.toggle("Step splits (tap at the end of each step)"):
+        usual = ", ".join(STEPS) if event in ("3x3", "3x3 OH") else "Step 1, Step 2"
+        names = st.text_input("Steps, separated by commas", usual, key=f"steps_{event}")
+        steps = [n.strip() for n in names.split(",") if n.strip()][:8]
     ghost = pick_ghost(event)
     speed_timer("solo", ss.n, inspection,
-                lambda r: record(r, event, scr, "solo", session, ghost), steps, ghost)
+                lambda r: record({**r, "steps": steps}, event, scr, "solo", session, ghost), steps, ghost)
     if "ghost_msg" in ss:
         won, message = ss.pop("ghost_msg")
         (st.success if won else st.info)(message)
@@ -2193,7 +2676,8 @@ elif page == "Timer":
         last = mine()[-1]
         st.write(f"Last solve: **{fmt(value(last))}** ({last['penalty']})")
         if last.get("splits"):
-            for col, step, split in zip(st.columns(4), STEPS, last["splits"]):
+            for col, step, split in zip(st.columns(len(last["splits"])), last.get("steps", STEPS),
+                                        last["splits"]):
                 col.metric(step, f"{split:.2f}")
         a, b, c, d = st.columns(4)
         a.button("OK", on_click=set_penalty, args=(last, "OK"))
@@ -2286,6 +2770,21 @@ elif page == "Drills":
 
 elif page == "TPS calculator":
     tps_page()
+
+elif page == "Virtual cube":
+    virtual_page()
+
+elif page == "Solvers":
+    solvers_page()
+
+elif page == "Sessions":
+    sessions_page()
+
+elif page == "Profile":
+    profile_page()
+
+elif page == "Friends":
+    friends_page()
 
 elif page == "Patterns":
     patterns_page()
